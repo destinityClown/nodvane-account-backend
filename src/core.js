@@ -127,10 +127,13 @@ export function parseLynkWebhook(body) {
     catch { utm = Object.fromEntries(new URLSearchParams(utm)); }
   }
   return {
-    event: body?.event ?? data.event ?? null,
-    messageId: body?.message_id ?? data.message_id ?? md.message_id ?? null,
-    refId: md.refId ?? data.refId ?? data.order_id ?? body?.refId ?? null,
-    grandTotal: data.grandTotal ?? md.grandTotal ?? body?.grandTotal ?? null,
+    event: body?.event ?? body?.type ?? data.event ?? data.type ?? md.event ?? null,
+    messageId: body?.message_id ?? body?.messageId ?? data.message_id ??
+      data.messageId ?? md.message_id ?? md.messageId ?? null,
+    refId: md.refId ?? md.ref_id ?? data.refId ?? data.ref_id ??
+      data.order_id ?? body?.refId ?? body?.ref_id ?? null,
+    grandTotal: data.grandTotal ?? data.grand_total ?? md.grandTotal ??
+      md.grand_total ?? body?.grandTotal ?? body?.grand_total ?? null,
     blockId: first.block_id ?? first.blockId ?? first.uuid ?? null,
     orderToken: utm?.utm_content ?? utm?.content ?? null,
   };

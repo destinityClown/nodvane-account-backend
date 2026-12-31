@@ -198,16 +198,32 @@ async function checkout(req, env, user) {
   return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr, checkoutUrl: url.toString() });
 }
 
+// Body webhook dibaca longgar: JSON, form-urlencoded, atau kosong.
+// Ping Test URL Lynk tidak membawa X-Lynk-Signature dan bentuk
+// payload-nya tidak didokumentasikan FAQ resmi (hanya wajib balas
+// 200), jadi ping dikenali dari event test ATAU ketiadaan total
+// field pembayaran + signature. Ping tidak mengubah apa pun.
+// Event pembayaran tetap wajib field lengkap + signature resmi.
+async function webhookBody(req) {
+  const text = await req.text().catch(() => "");
+  if (!text.trim()) return {};
+  try { const v = JSON.parse(text); return v && typeof v === "object" ? v : {}; }
+  catch { return Object.fromEntries(new URLSearchParams(text)); }
+}
+const LYNK_TEST_EVENTS = new Set(
+  ["test_event", "test", "ping", "test.ping", "webhook.test", "webhook_test"]);
+
 async function lynkWebhook(req, env) {
-  if (!env.LYNK_MERCHANT_KEY) return err(501, "webhook belum dikonfigurasi");
-  const body = await bodyJson(req);
-  if (!body) return err(400, "body tidak valid");
+  const body = await webhookBody(req);
   const p = parseLynkWebhook(body);
-  // Test URL Lynk: jawab 200 tanpa mengubah apa pun.
-  if (p.event === "test_event" || body.event === "test_event") return json({ ok: true, test: true });
+  const given = (req.headers.get("x-lynk-signature") ?? "").trim();
+  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
+  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
+  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given))
+    return json({ ok: true, test: true });
+  if (!env.LYNK_MERCHANT_KEY) return err(501, "webhook belum dikonfigurasi");
   if (!p.messageId || !p.refId || p.grandTotal == null) return err(400, "field webhook kurang");
   const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
-  const given = req.headers.get("x-lynk-signature") ?? "";
   if (!timingSafeEqual(expected, given.toLowerCase())) return err(401, "tanda tangan tidak valid");
   if (p.event !== "payment.received" && p.event !== "payment.expired")
     return json({ ok: true, ignored: p.event });
@@ -288,7 +304,8 @@ export default {
       if (req.method === "POST" && path === "/auth/register") return register(req, env);
       if (req.method === "POST" && path === "/auth/login") return login(req, env);
       if (req.method === "POST" && path === "/auth/google") return googleLogin(req, env);
-      if (req.method === "POST" && path === "/webhooks/lynk") return lynkWebhook(req, env);
+      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
+        return req.method === "GET" ? json({ ok: true, test: true }) : lynkWebhook(req, env);
       if (req.method === "POST" && path === "/auth/verify-email") {
         const b = await bodyJson(req);
         const userId = await consumeEmailToken(env, b?.token, "verify");

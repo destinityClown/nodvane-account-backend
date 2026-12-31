@@ -99,3 +99,36 @@ test("tanpa konfigurasi pembayaran menjawab 501", async () => {
   const r = await call(env, "POST", "/webhooks/lynk", { event: "payment.received" });
   assert.equal(r.status, 501);
 });
+
+test("ping Test URL Lynk 200 tanpa signature, pembayaran tetap ketat", async () => {
+  const env = makeEnv();
+  const raw = (body, headers = {}) => worker.fetch(new Request(
+    "https://backend.test/webhooks/lynk",
+    { method: "POST", headers, body }), env);
+  // Varian ping: event test, body kosong, form, JSON tanpa field pembayaran.
+  for (const [body, headers] of [
+    [JSON.stringify({ event: "test_event" }), { "content-type": "application/json" }],
+    ["", {}],
+    ["event=test_event", { "content-type": "application/x-www-form-urlencoded" }],
+    [JSON.stringify({}), { "content-type": "application/json" }],
+    [JSON.stringify({ data: { event: "test_event" } }), { "content-type": "application/json" }],
+  ]) {
+    const r = await raw(body, headers);
+    assert.equal(r.status, 200, body);
+    assert.equal((await r.json()).test, true);
+  }
+  let r = await call(env, "GET", "/webhooks/lynk");
+  assert.equal(r.status, 200);
+  // Ping tetap 200 walau secret belum terisi (Test URL sebelum Merchant Key tampil).
+  const envNoSecret = makeEnv(); delete envNoSecret.LYNK_MERCHANT_KEY;
+  r = await worker.fetch(new Request("https://backend.test/webhooks/lynk",
+    { method: "POST", body: "" }), envNoSecret);
+  assert.equal(r.status, 200);
+  // Pembayaran field kurang tetap 400, signature salah tetap 401.
+  r = await call(env, "POST", "/webhooks/lynk", { event: "payment.received" });
+  assert.equal(r.status, 400);
+  r = await call(env, "POST", "/webhooks/lynk",
+    { event: "payment.received", message_id: "M", data: { grandTotal: 9000, message_data: { refId: "R" } } },
+    { "x-lynk-signature": "salah" });
+  assert.equal(r.status, 401);
+});

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   PLANS, maskEmail, hashPassword, verifyPassword, premiumStatus,
   applyPlan, lynkSignature, parseLynkWebhook, validateSyncMetadata,
@@ -37,7 +38,9 @@ test("status premium + tenggang offline 7 hari", () => {
   assert.equal(premiumStatus(null, at).premium, false);
 });
 test("tanda tangan webhook lynk sesuai rumus resmi", async () => {
+  // FAQ resmi Lynk: sha256_hex(str(grandTotal)+str(refId)+str(message_id)+MerchantKey)
   const sig = await lynkSignature(9000, "REF1", "MSG1", "merchant-secret");
+  assert.equal(sig, createHash("sha256").update("9000REF1MSG1merchant-secret").digest("hex"));
   assert.match(sig, /^[0-9a-f]{64}$/);
   assert.notEqual(sig, await lynkSignature(49000, "REF1", "MSG1", "merchant-secret"));
   assert.notEqual(sig, await lynkSignature(9000, "REF1", "MSG1", "salah"));
