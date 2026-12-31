@@ -16,6 +16,43 @@ const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
 const err = (status, code) => json({ error: code }, status);
 
+// Aplikasi Tauri Android memanggil API lintas origin dari WebView.
+// Tanpa CORS, fetch JSON + Authorization gagal sebelum handler dan
+// aplikasi salah melaporkannya sebagai tidak ada koneksi. Hanya
+// origin WebView aplikasi sendiri yang diizinkan; webhook Lynk dan
+// pemanggil server-ke-server tidak membutuhkan CORS.
+const APP_ORIGINS = new Set([
+  "https://tauri.localhost",
+  "http://tauri.localhost",
+  "tauri://localhost",
+]);
+function withCors(req, res) {
+  const origin = req.headers.get("origin") ?? "";
+  if (!APP_ORIGINS.has(origin)) return res;
+  const headers = new Headers(res.headers);
+  headers.set("access-control-allow-origin", origin);
+  headers.set("vary", "Origin");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+function corsPreflight(req) {
+  const origin = req.headers.get("origin") ?? "";
+  if (!APP_ORIGINS.has(origin)) return err(403, "origin ditolak");
+  return new Response(null, { status: 204, headers: {
+    "access-control-allow-origin": origin,
+    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "access-control-allow-headers": "authorization, content-type",
+    "access-control-max-age": "86400",
+    "vary": "Origin, Access-Control-Request-Headers",
+  } });
+}
+function authConfig(env) {
+  return {
+    google: Boolean(env.GOOGLE_CLIENT_ID),
+    email: Boolean(env.RESEND_API_KEY && env.MAIL_FROM),
+    checkout: Boolean(env.LYNK_CHECKOUT_URL_MONTHLY && env.LYNK_CHECKOUT_URL_PERMANENT),
+  };
+}
+
 async function bodyJson(req) {
   try { return await req.json(); } catch { return null; }
 }
@@ -84,8 +121,19 @@ async function register(req, env) {
   if (!email || typeof b?.password !== "string" || b.password.length < PASSWORD_MIN_LENGTH)
     return err(400, "email/password tidak valid");
   if (!(await rateLimit(env, `register:${email}`, 5))) return err(429, "terlalu sering");
-  const existing = await env.DB.prepare("SELECT id FROM users WHERE email=?").bind(email).first();
-  // Jawaban sama untuk email terdaftar: jangan jadi oracle akun.
+  // Jangan membuat akun yang tidak akan pernah bisa diverifikasi.
+  if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
+    return err(501, "email belum dikonfigurasi");
+  const existing = await env.DB.prepare(
+    "SELECT id,email,email_verified_at FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+  if (existing && !existing.email_verified_at) {
+    // Pendaftaran ulang akun belum terverifikasi = kirim kode baru,
+    // bukan jebakan layar verifikasi tanpa kode.
+    const sent = await issueEmailToken(env, existing, "verify");
+    return json({ ok: true, emailDelivery: sent ? "queued" : "not_configured",
+      ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
+  }
+  // Jawaban sama untuk email terverifikasi: jangan jadi oracle akun.
   if (existing) return json({ ok: true, emailDelivery: "queued" }, 202);
   const user = { id: randomId(), email };
   await env.DB.prepare(
@@ -364,12 +412,13 @@ async function syncPut(req, env, user) {
   return json({ ok: true, blobVersion: version, updatedAt: nowSec() });
 }
 
-export default {
-  async fetch(req, env) {
+async function handle(req, env) {
     const url = new URL(req.url);
     const path = url.pathname;
     try {
+      if (req.method === "OPTIONS") return corsPreflight(req);
       if (path === "/health") return json({ ok: true, service: "nodvane-account", deployed: true });
+      if (req.method === "GET" && path === "/auth/config") return json(authConfig(env));
       if (req.method === "POST" && path === "/auth/register") return register(req, env);
       if (req.method === "POST" && path === "/auth/login") return login(req, env);
       if (req.method === "POST" && path === "/auth/google") return googleLogin(req, env);
@@ -388,9 +437,12 @@ export default {
         const email = normalizeEmail(b?.email);
         const user = email && await env.DB.prepare(
           "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+        if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
+          return err(501, "email belum dikonfigurasi");
         let sent = null;
         if (user && await rateLimit(env, `reset:${email}`, 5)) sent = await issueEmailToken(env, user, "reset");
-        return json({ ok: true, ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
+        return json({ ok: true, emailDelivery: "queued",
+          ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
       }
       if (req.method === "POST" && path === "/auth/reset") {
         const b = await bodyJson(req);
@@ -479,5 +531,10 @@ export default {
     } catch (e) {
       return err(500, "kesalahan server");
     }
+}
+
+export default {
+  async fetch(req, env) {
+    return withCors(req, await handle(req, env));
   },
 };

@@ -196,3 +196,39 @@ test("webhook resmi v2: totals customerPay, stale/tamper ditolak, TEST tidak ful
   assert.equal(r.status, 200);
   assert.equal((await r.json()).test, true);
 });
+
+test("CORS hanya origin WebView aplikasi + konfigurasi auth jujur", async () => {
+  const env = makeEnv();
+  let r = await worker.fetch(new Request("https://backend.test/auth/login", {
+    method: "OPTIONS",
+    headers: { origin: "https://tauri.localhost",
+      "access-control-request-method": "POST",
+      "access-control-request-headers": "content-type, authorization" },
+  }), env);
+  assert.equal(r.status, 204);
+  assert.equal(r.headers.get("access-control-allow-origin"), "https://tauri.localhost");
+  assert.match(r.headers.get("access-control-allow-headers"), /authorization/);
+
+  r = await worker.fetch(new Request("https://backend.test/auth/config", {
+    headers: { origin: "https://tauri.localhost" },
+  }), env);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("access-control-allow-origin"), "https://tauri.localhost");
+  assert.deepEqual(await r.json(), { google: false, email: false, checkout: true });
+
+  r = await worker.fetch(new Request("https://backend.test/auth/config", {
+    headers: { origin: "https://jahat.example" },
+  }), env);
+  assert.equal(r.headers.get("access-control-allow-origin"), null);
+});
+
+test("register tanpa email terkonfigurasi tidak membuat akun terjebak", async () => {
+  const env = makeEnv();
+  delete env.ALLOW_DEV_TOKENS;
+  const r = await call(env, "POST", "/auth/register",
+    { email: "terjebak@example.com", password: "password-uji-123" });
+  assert.equal(r.status, 501);
+  const r2 = await call(env, "POST", "/auth/login",
+    { email: "terjebak@example.com", password: "password-uji-123" });
+  assert.equal(r2.status, 401);
+});
