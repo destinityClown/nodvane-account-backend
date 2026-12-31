@@ -49,7 +49,8 @@ function authConfig(env) {
   return {
     google: Boolean(env.GOOGLE_CLIENT_ID),
     email: Boolean(env.RESEND_API_KEY && env.MAIL_FROM),
-    checkout: Boolean(env.LYNK_CHECKOUT_URL_MONTHLY && env.LYNK_CHECKOUT_URL_PERMANENT),
+    checkout: Boolean(env.LYNK_MERCHANT_KEY && env.LYNK_CHECKOUT_URL_MONTHLY &&
+      env.LYNK_CHECKOUT_URL_PERMANENT && env.LYNK_BLOCK_MONTHLY && env.LYNK_BLOCK_PERMANENT),
   };
 }
 
@@ -108,6 +109,11 @@ async function sendEmailToken(env, email, purpose, token) {
   return res.ok ? {} : null;
 }
 async function issueEmailToken(env, user, purpose) {
+  // Token baru membatalkan token lama tujuan sama: kode lama di
+  // email sebelumnya tidak boleh tetap hidup.
+  await env.DB.prepare(
+    "UPDATE email_tokens SET used_at=? WHERE user_id=? AND purpose=? AND used_at IS NULL"
+  ).bind(nowSec(), user.id, purpose).run();
   const token = randomToken(24);
   await env.DB.prepare(
     "INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)"
@@ -127,8 +133,11 @@ async function register(req, env) {
   const existing = await env.DB.prepare(
     "SELECT id,email,email_verified_at FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
   if (existing && !existing.email_verified_at) {
-    // Pendaftaran ulang akun belum terverifikasi = kirim kode baru,
-    // bukan jebakan layar verifikasi tanpa kode.
+    // Pendaftaran ulang akun belum terverifikasi = password terbaru
+    // yang berlaku + kode baru. Tanpa ini pengguna mengunci dirinya
+    // sendiri: verifikasi sukses, login password baru ditolak.
+    await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
+      .bind(await hashPassword(b.password), existing.id).run();
     const sent = await issueEmailToken(env, existing, "verify");
     return json({ ok: true, emailDelivery: sent ? "queued" : "not_configured",
       ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
@@ -234,7 +243,10 @@ async function checkout(req, env, user) {
   if (!plan) return err(400, "plan tidak dikenal");
   if (!user.email_verified_at) return err(403, "email belum diverifikasi");
   const base = plan.id === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
-  if (!base || !env.LYNK_MERCHANT_KEY) return err(501, "pembayaran belum dikonfigurasi");
+  if (!authConfig(env).checkout || !base) return err(501, "pembayaran belum dikonfigurasi");
+  const currentEnt = await entitlement(env, user.id);
+  if (plan.id === "monthly" && currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
+    return err(409, "Premium permanen sudah aktif");
   if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
   const orderId = randomToken(18);
   await env.DB.prepare(
@@ -364,13 +376,17 @@ async function lynkWebhook(req, env) {
   // dikonfigurasi owner. Wajib dibuktikan webhook uji nyata.
   const plan = PLANS[order.plan];
   const expectedBlock = order.plan === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
-  if (Number(p.customerPay ?? p.grandTotal) < plan.priceIdr ||
+  if (Number(p.customerPay ?? p.grandTotal) < order.price_idr ||
       (expectedBlock && p.blockId && p.blockId !== expectedBlock)) {
     await record("rejected");
     return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
   }
   if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
   if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
+  if (order.status === "pending" && nowSec() - order.created_at > 7 * 86400) {
+    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=?").bind(order.id).run();
+    await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
+  }
   const next = applyPlan(await entitlement(env, order.user_id), order.plan);
   await env.DB.batch([
     env.DB.prepare("UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=? WHERE id=?")

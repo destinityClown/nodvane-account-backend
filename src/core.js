@@ -102,6 +102,10 @@ export function applyPlan(row, planId, at = nowSec()) {
   const plan = PLANS[planId];
   if (!plan) return null;
   if (planId === "permanent") return { plan: "permanent", premium_until: null };
+  // Link bulanan lama yang dibayar sesudah Permanen aktif tidak
+  // boleh menurunkan entitlement menjadi bulanan.
+  if (row && row.plan === "permanent" && !row.revoked_at)
+    return { plan: "permanent", premium_until: null };
   const base = row && row.plan === "monthly" && row.premium_until > at && !row.revoked_at
     ? row.premium_until : at;
   return { plan: "monthly", premium_until: base + plan.durationDays * 86400 };

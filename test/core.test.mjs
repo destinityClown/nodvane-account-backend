@@ -27,6 +27,8 @@ test("bulanan menumpuk dari akhir masa aktif", () => {
   assert.equal(applyPlan(row, "monthly", at).premium_until, at + 40 * 86400);
   assert.equal(applyPlan(null, "monthly", at).premium_until, at + 30 * 86400);
   assert.deepEqual(applyPlan(row, "permanent", at), { plan: "permanent", premium_until: null });
+  assert.deepEqual(applyPlan({ plan: "permanent", premium_until: null, revoked_at: null }, "monthly", at),
+    { plan: "permanent", premium_until: null });
 });
 test("status premium + tenggang offline 7 hari", () => {
   const at = 1_700_000_000;

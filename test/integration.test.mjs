@@ -23,6 +23,8 @@ function makeEnv() {
     LYNK_MERCHANT_KEY: "test-merchant-key",
     LYNK_CHECKOUT_URL_MONTHLY: "https://lynk.id/contoh/premium-bulanan",
     LYNK_CHECKOUT_URL_PERMANENT: "https://lynk.id/contoh/premium-permanen",
+    LYNK_BLOCK_MONTHLY: "block-bulanan",
+    LYNK_BLOCK_PERMANENT: "block-permanen",
     ADMIN_TOKEN: "test-admin",
   };
 }
@@ -163,7 +165,7 @@ test("webhook resmi v2: totals customerPay, stale/tamper ditolak, TEST tidak ful
   const payload = { event: "payment.received",
     data: { message_id: "MSG-V2-1", message_title: "",
       message_data: { refId: "REF-V2-1",
-        items: [{ uuid: "UUID-1", utm_params: { utm_content: orderId } }],
+        items: [{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }],
         totals: { grandTotal: 4600, customerPay: 9000, convenienceFee: -4400 } } } };
   const rawBody = JSON.stringify(payload);
   const ts = String(Math.floor(Date.now() / 1000));
@@ -231,4 +233,25 @@ test("register tanpa email terkonfigurasi tidak membuat akun terjebak", async ()
   const r2 = await call(env, "POST", "/auth/login",
     { email: "terjebak@example.com", password: "password-uji-123" });
   assert.equal(r2.status, 401);
+});
+
+test("register ulang belum verifikasi mengganti password + token lama mati", async () => {
+  const env = makeEnv();
+  let r = await call(env, "POST", "/auth/register",
+    { email: "ulang@example.com", password: "password-lama-123" });
+  const first = (await r.json()).devToken;
+  r = await call(env, "POST", "/auth/register",
+    { email: "ulang@example.com", password: "password-baru-123" });
+  const second = (await r.json()).devToken;
+  assert.notEqual(first, second);
+  r = await call(env, "POST", "/auth/verify-email", { token: first });
+  assert.equal(r.status, 400);
+  r = await call(env, "POST", "/auth/verify-email", { token: second });
+  assert.equal(r.status, 200);
+  r = await call(env, "POST", "/auth/login",
+    { email: "ulang@example.com", password: "password-lama-123" });
+  assert.equal(r.status, 401);
+  r = await call(env, "POST", "/auth/login",
+    { email: "ulang@example.com", password: "password-baru-123" });
+  assert.equal(r.status, 200);
 });
