@@ -7,7 +7,8 @@ import {
   PLANS, SYNC_BLOB_MAX_BYTES, PASSWORD_MIN_LENGTH, nowSec, randomId,
   randomToken, sha256Hex, timingSafeEqual, maskEmail, normalizeEmail,
   hashPassword, verifyPassword, premiumStatus, applyPlan,
-  lynkSignature, parseLynkWebhook, validateSyncMetadata, base64UrlDecode,
+  lynkSignature, parseLynkWebhook, payloadShape, safeEventName,
+  validateSyncMetadata, base64UrlDecode,
 } from "./core.js";
 
 const SESSION_DAYS = 90;
@@ -206,41 +207,88 @@ async function checkout(req, env, user) {
 // Event pembayaran tetap wajib field lengkap + signature resmi.
 async function webhookBody(req) {
   const text = await req.text().catch(() => "");
-  if (!text.trim()) return {};
-  try { const v = JSON.parse(text); return v && typeof v === "object" ? v : {}; }
-  catch { return Object.fromEntries(new URLSearchParams(text)); }
+  const meta = { bodyChars: text.length, parse: "empty" };
+  if (!text.trim()) return { body: {}, meta };
+  try {
+    const v = JSON.parse(text);
+    meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
+    return { body: v && typeof v === "object" ? v : {}, meta };
+  } catch {
+    meta.parse = "form";
+    return { body: Object.fromEntries(new URLSearchParams(text)), meta };
+  }
 }
 const LYNK_TEST_EVENTS = new Set(
   ["test_event", "test", "ping", "test.ping", "webhook.test", "webhook_test"]);
 
+// Diagnostik webhook: bentuk payload saja (nama field/tipe/panjang,
+// kehadiran field, panjang signature) — nilai payload, email,
+// token, dan signature tidak pernah dicatat. Masuk console log
+// (Workers Logs) + audit_log D1 (action lynk_webhook_diag,
+// dibatasi 120/jam supaya endpoint publik tidak mengisi DB).
+// Kegagalan pencatatan tidak boleh menggagalkan webhook.
+async function logWebhookDiag(env, diag) {
+  try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
+  try {
+    if (await rateLimit(env, "lynk-diag", 120))
+      await env.DB.prepare(
+        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
+      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
+  } catch {}
+}
+
 async function lynkWebhook(req, env) {
-  const body = await webhookBody(req);
+  const { body, meta } = await webhookBody(req);
   const p = parseLynkWebhook(body);
   const given = (req.headers.get("x-lynk-signature") ?? "").trim();
+  const diag = {
+    method: req.method,
+    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
+    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
+    ...meta,
+    event: safeEventName(p.event),
+    fields: {
+      messageId: p.messageId == null ? null : typeof p.messageId,
+      refId: p.refId == null ? null : typeof p.refId,
+      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
+      blockId: p.blockId != null, orderToken: p.orderToken != null,
+    },
+    signaturePresent: !!given, signatureLength: given.length,
+    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
+    shape: payloadShape(body).slice(0, 1200),
+  };
+  const reply = async (outcome, response) => {
+    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
+    return response;
+  };
   const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
   const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
   if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given))
-    return json({ ok: true, test: true });
-  if (!env.LYNK_MERCHANT_KEY) return err(501, "webhook belum dikonfigurasi");
-  if (!p.messageId || !p.refId || p.grandTotal == null) return err(400, "field webhook kurang");
+    return reply("test", json({ ok: true, test: true }));
+  if (!env.LYNK_MERCHANT_KEY)
+    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
+  if (!p.messageId || !p.refId || p.grandTotal == null)
+    return reply("missing_fields",
+      json({ error: "field webhook kurang", diag: { event: diag.event, fields: diag.fields, shape: diag.shape } }, 400));
   const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
-  if (!timingSafeEqual(expected, given.toLowerCase())) return err(401, "tanda tangan tidak valid");
+  if (!timingSafeEqual(expected, given.toLowerCase()))
+    return reply("bad_signature", err(401, "tanda tangan tidak valid"));
   if (p.event !== "payment.received" && p.event !== "payment.expired")
-    return json({ ok: true, ignored: p.event });
+    return reply("ignored", json({ ok: true, ignored: p.event }));
   const seen = await env.DB.prepare("SELECT message_id FROM payment_events WHERE message_id=?")
     .bind(String(p.messageId)).first();
-  if (seen) return json({ ok: true, duplicate: true });
+  if (seen) return reply("duplicate", json({ ok: true, duplicate: true }));
   const order = p.orderToken
     ? await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(p.orderToken).first() : null;
   const record = (result) => env.DB.prepare(
     "INSERT OR IGNORE INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?)"
   ).bind(String(p.messageId), order?.id ?? null, p.event, result, nowSec()).run();
-  if (!order) { await record("rejected"); return err(422, "order tidak dikenal"); }
+  if (!order) { await record("rejected"); return reply("rejected_order", err(422, "order tidak dikenal")); }
   if (p.event === "payment.expired") {
     await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
       .bind(order.id).run();
     await record("applied");
-    return json({ ok: true });
+    return reply("expired_applied", json({ ok: true }));
   }
   // Jumlah: grandTotal bisa memuat fee di atas harga produk; di bawah
   // harga snapshot wajib ditolak. Produk dicocokkan bila block id
@@ -250,10 +298,10 @@ async function lynkWebhook(req, env) {
   if (Number(p.grandTotal) < plan.priceIdr ||
       (expectedBlock && p.blockId && p.blockId !== expectedBlock)) {
     await record("rejected");
-    return err(422, "jumlah/produk tidak cocok");
+    return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
   }
-  if (order.status === "paid") { await record("duplicate"); return json({ ok: true, duplicate: true }); }
-  if (order.status === "refunded") { await record("rejected"); return err(422, "order sudah refund"); }
+  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
+  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
   const next = applyPlan(await entitlement(env, order.user_id), order.plan);
   await env.DB.batch([
     env.DB.prepare("UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=? WHERE id=?")
@@ -268,7 +316,7 @@ async function lynkWebhook(req, env) {
     ).bind(String(p.messageId), order.id, p.event, "applied", nowSec()),
   ]);
   await audit(env, order.user_id, "premium_activated", order.plan);
-  return json({ ok: true });
+  return reply("applied", json({ ok: true }));
 }
 
 async function syncPut(req, env, user) {

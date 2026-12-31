@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   PLANS, maskEmail, hashPassword, verifyPassword, premiumStatus,
-  applyPlan, lynkSignature, parseLynkWebhook, validateSyncMetadata,
+  applyPlan, lynkSignature, parseLynkWebhook, payloadShape, validateSyncMetadata,
 } from "../src/core.js";
 
 test("harga keputusan owner", () => {
@@ -66,4 +66,22 @@ test("metadata sync lemah ditolak", () => {
     kdf: { name: "pbkdf2-sha256", iterations: 600000 } }), null);
   assert.ok(validateSyncMetadata({ ...base, cipher: "rc4",
     kdf: { name: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } }));
+});
+
+test("parse webhook: JSON-string bersarang + varian field", () => {
+  const p = parseLynkWebhook({
+    event: "payment_received", event_id: "M2",
+    data: JSON.stringify({ grand_total: 49000,
+      message_data: JSON.stringify({ ref_id: "R2" }),
+      items: JSON.stringify([{ uuid: "B2", utm_params: "utm_content=ORD2" }]) }),
+  });
+  assert.deepEqual(p, { event: "payment.received", messageId: "M2", refId: "R2",
+    grandTotal: 49000, blockId: "B2", orderToken: "ORD2" });
+});
+test("payloadShape: bentuk saja, nilai tidak bocor", () => {
+  const shape = payloadShape({ event: "payment.received",
+    customer: { email: "rahasia@example.com" }, data: { grandTotal: 9000, items: [{ id: "x" }] } });
+  assert.ok(shape.includes("email:string(19)"));
+  assert.ok(shape.includes("grandTotal:number"));
+  assert.ok(!shape.includes("rahasia") && !shape.includes("9000") && !shape.includes("payment"));
 });

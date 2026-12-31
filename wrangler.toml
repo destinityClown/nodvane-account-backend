@@ -5,6 +5,10 @@ main = "src/index.js"
 workers_dev = true
 compatibility_date = "2026-01-01"
 
+# Workers Logs: diagnostik webhook (bentuk payload saja, tanpa nilai)
+[observability]
+enabled = true
+
 [[d1_databases]]
 binding = "DB"
 database_name = "nodvane-account"

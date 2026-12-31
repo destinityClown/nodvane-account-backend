@@ -114,29 +114,73 @@ export async function lynkSignature(grandTotal, refId, messageId, merchantKey) {
 }
 
 // Ekstraksi payload webhook. Bentuk persis wajib dicocokkan dengan
-// webhook uji nyata sebelum deploy (gerbang di DEPLOY-CHECKLIST.md);
-// parser ini menerima varian field yang didokumentasikan FAQ.
-export function parseLynkWebhook(body) {
-  const data = body?.data ?? body ?? {};
-  const md = data.message_data ?? data.messageData ?? {};
-  const items = data.items ?? md.items ?? body?.items ?? [];
-  const first = Array.isArray(items) ? items[0] ?? {} : {};
-  let utm = first.utm_params ?? first.utmParams ?? data.utm_params ?? {};
-  if (typeof utm === "string") {
-    try { utm = JSON.parse(utm); }
-    catch { utm = Object.fromEntries(new URLSearchParams(utm)); }
+// webhook uji nyata; parser menerima varian field FAQ resmi plus
+// JSON-string bersarang (data/message_data/items/utm_params sebagai
+// string). Pelonggaran ekstraksi aman: aktivasi tetap wajib
+// signature Merchant Key atas grandTotal+refId+message_id hasil
+// ekstraksi, jadi field salah tebak hanya berujung 401.
+function asObject(v) {
+  if (v && typeof v === "object") return v;
+  if (typeof v === "string" && v.trim()) {
+    try { const p = JSON.parse(v); if (p && typeof p === "object") return p; } catch {}
+    try { return Object.fromEntries(new URLSearchParams(v)); } catch {}
   }
+  return {};
+}
+function normalizeEvent(v) {
+  if (typeof v !== "string") return null;
+  const e = v.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (e === "payment_received") return "payment.received";
+  if (e === "payment_expired") return "payment.expired";
+  return e || null;
+}
+export function parseLynkWebhook(body) {
+  const root = asObject(body);
+  const data = asObject(root.data ?? root);
+  const md = asObject(data.message_data ?? data.messageData ?? root.message_data);
+  let items = data.items ?? md.items ?? root.items ?? [];
+  if (typeof items === "string") items = asObject(items);
+  if (items && !Array.isArray(items)) items = [items];
+  const first = asObject(Array.isArray(items) ? items[0] : null);
+  const utm = asObject(first.utm_params ?? first.utmParams ?? data.utm_params);
   return {
-    event: body?.event ?? body?.type ?? data.event ?? data.type ?? md.event ?? null,
-    messageId: body?.message_id ?? body?.messageId ?? data.message_id ??
-      data.messageId ?? md.message_id ?? md.messageId ?? null,
-    refId: md.refId ?? md.ref_id ?? data.refId ?? data.ref_id ??
-      data.order_id ?? body?.refId ?? body?.ref_id ?? null,
+    event: normalizeEvent(root.event ?? root.type ?? root.event_type ??
+      data.event ?? data.type ?? data.event_type ?? md.event ?? null),
+    messageId: root.message_id ?? root.messageId ?? root.event_id ??
+      data.message_id ?? data.messageId ?? data.event_id ??
+      md.message_id ?? md.messageId ?? null,
+    refId: md.refId ?? md.ref_id ?? md.reference_id ?? data.refId ??
+      data.ref_id ?? data.reference_id ?? data.order_id ?? data.orderId ??
+      data.transaction_id ?? data.invoice_id ??
+      root.refId ?? root.ref_id ?? root.order_id ?? null,
     grandTotal: data.grandTotal ?? data.grand_total ?? md.grandTotal ??
-      md.grand_total ?? body?.grandTotal ?? body?.grand_total ?? null,
+      md.grand_total ?? root.grandTotal ?? root.grand_total ??
+      data.total ?? md.total ?? null,
     blockId: first.block_id ?? first.blockId ?? first.uuid ?? null,
-    orderToken: utm?.utm_content ?? utm?.content ?? null,
+    orderToken: utm.utm_content ?? utm.content ?? null,
   };
+}
+
+// Bentuk payload untuk diagnostik: nama field + tipe + panjang saja.
+// Nilai TIDAK pernah ikut (email, token, signature, nominal, id
+// semua disembunyikan), jadi aman masuk log/audit.
+const safeKey = (k) => String(k).slice(0, 64).replace(/[^A-Za-z0-9_.-]/g, "?");
+export function payloadShape(v, depth = 0) {
+  if (v === null || v === undefined) return "null";
+  if (Array.isArray(v))
+    return `array(${v.length})` + (v.length && depth < 3 ? `[${payloadShape(v[0], depth + 1)}]` : "");
+  if (typeof v === "object") {
+    const keys = Object.keys(v).sort();
+    if (depth >= 3) return `object(${keys.length}keys)`;
+    const shown = keys.slice(0, 32)
+      .map((k) => `${safeKey(k)}:${payloadShape(v[k], depth + 1)}`).join(",");
+    return `{${shown}${keys.length > 32 ? ",…" : ""}}`;
+  }
+  if (typeof v === "string") return `string(${v.length})`;
+  return typeof v; // number | boolean
+}
+export function safeEventName(v) {
+  return typeof v === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
 }
 
 export function validateSyncMetadata(meta) {

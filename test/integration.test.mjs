@@ -132,3 +132,18 @@ test("ping Test URL Lynk 200 tanpa signature, pembayaran tetap ketat", async () 
     { "x-lynk-signature": "salah" });
   assert.equal(r.status, 401);
 });
+
+test("diagnostik webhook 400: bentuk tercatat, nilai tidak bocor", async () => {
+  const env = makeEnv();
+  const r = await call(env, "POST", "/webhooks/lynk",
+    { event: "payment.received", customer: { email: "rahasia@example.com" },
+      data: { message_data: { refId: "REF-RAHASIA" } } },
+    { "x-lynk-signature": "sig-rahasia" });
+  assert.equal(r.status, 400);
+  const body = await r.json();
+  assert.equal(body.diag.fields.refId, "string");
+  assert.equal(body.diag.fields.messageId, null);
+  assert.ok(body.diag.shape.includes("email:string(19)"));
+  const text = JSON.stringify(body);
+  assert.ok(!text.includes("rahasia@example.com") && !text.includes("REF-RAHASIA") && !text.includes("sig-rahasia"));
+});
