@@ -107,10 +107,33 @@ export function applyPlan(row, planId, at = nowSec()) {
   return { plan: "monthly", premium_until: base + plan.durationDays * 86400 };
 }
 
-// Tanda tangan webhook Lynk resmi (FAQ Open API Lynk.id):
+// Tanda tangan webhook Lynk v1 (deprecated, FAQ Open API Lynk.id):
 // sha256_hex(str(grandTotal) + str(refId) + str(message_id) + MerchantKey)
+// grandTotal = data.message_data.totals.grandTotal.
 export async function lynkSignature(grandTotal, refId, messageId, merchantKey) {
-  return sha256Hex(`${grandTotal}${refId}${messageId}${merchantKey}`);
+  const total = Number.isInteger(Number(grandTotal)) ? String(Number(grandTotal)) : String(grandTotal);
+  return sha256Hex(`${total}${refId}${messageId}${merchantKey}`);
+}
+
+// Tanda tangan webhook Lynk v2 (resmi, api.lynk.id/docs):
+// lowercase hex HMAC-SHA256(key=MerchantKey,
+//   message=X-Lynk-Timestamp + "\n" + raw_body_persis).
+// Timestamp unix detik, toleransi 5 menit anti-replay.
+export const LYNK_TIMESTAMP_TOLERANCE_SEC = 300;
+export async function lynkSignatureV2(timestamp, rawBody, merchantKey) {
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(String(merchantKey)),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign(
+    "HMAC", key, enc.encode(`${timestamp}\n${rawBody}`));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+export async function verifyLynkSignatureV2(
+  timestamp, rawBody, given, merchantKey, at = nowSec()) {
+  if (!/^\d+$/.test(String(timestamp ?? ""))) return false;
+  if (Math.abs(at - Number(timestamp)) > LYNK_TIMESTAMP_TOLERANCE_SEC) return false;
+  const expected = await lynkSignatureV2(timestamp, rawBody, merchantKey);
+  return timingSafeEqual(expected, String(given ?? "").trim().toLowerCase());
 }
 
 // Ekstraksi payload webhook. Bentuk persis wajib dicocokkan dengan
@@ -138,25 +161,35 @@ export function parseLynkWebhook(body) {
   const root = asObject(body);
   const data = asObject(root.data ?? root);
   const md = asObject(data.message_data ?? data.messageData ?? root.message_data);
-  let items = data.items ?? md.items ?? root.items ?? [];
+  const totals = asObject(md.totals ?? data.totals ?? root.totals);
+  let items = md.items ?? data.items ?? root.items ?? [];
   if (typeof items === "string") items = asObject(items);
   if (items && !Array.isArray(items)) items = [items];
-  const first = asObject(Array.isArray(items) ? items[0] : null);
-  const utm = asObject(first.utm_params ?? first.utmParams ?? data.utm_params);
+  const itemList = (Array.isArray(items) ? items : []).map(asObject);
+  const withUtm = itemList.find((it) => {
+    const u = asObject(it.utm_params ?? it.utmParams ?? it.utm);
+    return u.utm_content ?? u.content;
+  });
+  const first = withUtm ?? itemList[0] ?? {};
+  const utm = asObject(first.utm_params ?? first.utmParams ?? first.utm ??
+    md.utm_params ?? data.utm_params);
   return {
     event: normalizeEvent(root.event ?? root.type ?? root.event_type ??
       data.event ?? data.type ?? data.event_type ?? md.event ?? null),
-    messageId: root.message_id ?? root.messageId ?? root.event_id ??
-      data.message_id ?? data.messageId ?? data.event_id ??
+    messageId: data.message_id ?? data.messageId ?? data.event_id ??
+      root.message_id ?? root.messageId ?? root.event_id ??
       md.message_id ?? md.messageId ?? null,
+    messageTitle: data.message_title ?? root.message_title ?? null,
     refId: md.refId ?? md.ref_id ?? md.reference_id ?? data.refId ??
       data.ref_id ?? data.reference_id ?? data.order_id ?? data.orderId ??
       data.transaction_id ?? data.invoice_id ??
       root.refId ?? root.ref_id ?? root.order_id ?? null,
-    grandTotal: data.grandTotal ?? data.grand_total ?? md.grandTotal ??
+    grandTotal: totals.grandTotal ?? totals.grand_total ??
+      data.grandTotal ?? data.grand_total ?? md.grandTotal ??
       md.grand_total ?? root.grandTotal ?? root.grand_total ??
       data.total ?? md.total ?? null,
-    blockId: first.block_id ?? first.blockId ?? first.uuid ?? null,
+    customerPay: totals.customerPay ?? totals.customer_pay ?? null,
+    blockId: first.uuid ?? first.block_id ?? first.blockId ?? null,
     orderToken: utm.utm_content ?? utm.content ?? null,
   };
 }

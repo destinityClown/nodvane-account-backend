@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import worker from "../src/index.js";
-import { lynkSignature } from "../src/core.js";
+import { lynkSignature, lynkSignatureV2 } from "../src/core.js";
 
 // Shim D1 di atas SQLite lokal: bukti alur handler, bukan bukti
 // Cloudflare produksi.
@@ -146,4 +146,53 @@ test("diagnostik webhook 400: bentuk tercatat, nilai tidak bocor", async () => {
   assert.ok(body.diag.shape.includes("email:string(19)"));
   const text = JSON.stringify(body);
   assert.ok(!text.includes("rahasia@example.com") && !text.includes("REF-RAHASIA") && !text.includes("sig-rahasia"));
+});
+
+test("webhook resmi v2: totals customerPay, stale/tamper ditolak, TEST tidak fulfil", async () => {
+  const env = makeEnv();
+  let r = await call(env, "POST", "/auth/register",
+    { email: "v2@example.com", password: "password-uji-123" });
+  const { devToken } = await r.json();
+  await call(env, "POST", "/auth/verify-email", { token: devToken });
+  r = await call(env, "POST", "/auth/login",
+    { email: "v2@example.com", password: "password-uji-123" });
+  const me = await r.json();
+  const auth = { authorization: `Bearer ${me.token}` };
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  const { orderId } = await r.json();
+  const payload = { event: "payment.received",
+    data: { message_id: "MSG-V2-1", message_title: "",
+      message_data: { refId: "REF-V2-1",
+        items: [{ uuid: "UUID-1", utm_params: { utm_content: orderId } }],
+        totals: { grandTotal: 4600, customerPay: 9000, convenienceFee: -4400 } } } };
+  const rawBody = JSON.stringify(payload);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sigV2 = await lynkSignatureV2(ts, rawBody, "test-merchant-key");
+  const post = (body, headers) => worker.fetch(new Request(
+    "https://backend.test/webhooks/lynk",
+    { method: "POST", headers: { "content-type": "application/json", ...headers }, body }), env);
+  // Timestamp basi ditolak walau signature benar untuk timestamp itu.
+  const staleTs = String(Number(ts) - 3600);
+  r = await post(rawBody, { "x-lynk-timestamp": staleTs,
+    "x-lynk-signature-v2": await lynkSignatureV2(staleTs, rawBody, "test-merchant-key") });
+  assert.equal(r.status, 401);
+  // Body diubah sesudah signing ditolak.
+  r = await post(rawBody.replace("9000", "9001"),
+    { "x-lynk-timestamp": ts, "x-lynk-signature-v2": sigV2 });
+  assert.equal(r.status, 401);
+  // V2 benar + customerPay cocok harga (grandTotal terpotong fee) -> aktif.
+  r = await post(rawBody, { "x-lynk-timestamp": ts, "x-lynk-signature-v2": sigV2 });
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/premium/status", null, auth);
+  assert.equal((await r.json()).premium, true);
+  // Sample Test URL signed: 200 test, tidak fulfil order tak dikenal.
+  const testPayload = { event: "payment.received",
+    data: { message_id: "MSG-TEST", message_title: "TEST Webhook POST",
+      message_data: { refId: "REF-TEST", items: [],
+        totals: { grandTotal: 59000, customerPay: 63400 } } } };
+  const testRaw = JSON.stringify(testPayload);
+  r = await post(testRaw, { "x-lynk-timestamp": ts,
+    "x-lynk-signature-v2": await lynkSignatureV2(ts, testRaw, "test-merchant-key") });
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).test, true);
 });

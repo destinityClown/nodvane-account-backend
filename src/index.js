@@ -7,7 +7,7 @@ import {
   PLANS, SYNC_BLOB_MAX_BYTES, PASSWORD_MIN_LENGTH, nowSec, randomId,
   randomToken, sha256Hex, timingSafeEqual, maskEmail, normalizeEmail,
   hashPassword, verifyPassword, premiumStatus, applyPlan,
-  lynkSignature, parseLynkWebhook, payloadShape, safeEventName,
+  lynkSignature, verifyLynkSignatureV2, parseLynkWebhook, payloadShape, safeEventName,
   validateSyncMetadata, base64UrlDecode,
 } from "./core.js";
 
@@ -208,14 +208,14 @@ async function checkout(req, env, user) {
 async function webhookBody(req) {
   const text = await req.text().catch(() => "");
   const meta = { bodyChars: text.length, parse: "empty" };
-  if (!text.trim()) return { body: {}, meta };
+  if (!text.trim()) return { body: {}, meta, raw: text };
   try {
     const v = JSON.parse(text);
     meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
-    return { body: v && typeof v === "object" ? v : {}, meta };
+    return { body: v && typeof v === "object" ? v : {}, meta, raw: text };
   } catch {
     meta.parse = "form";
-    return { body: Object.fromEntries(new URLSearchParams(text)), meta };
+    return { body: Object.fromEntries(new URLSearchParams(text)), meta, raw: text };
   }
 }
 const LYNK_TEST_EVENTS = new Set(
@@ -238,9 +238,11 @@ async function logWebhookDiag(env, diag) {
 }
 
 async function lynkWebhook(req, env) {
-  const { body, meta } = await webhookBody(req);
+  const { body, meta, raw } = await webhookBody(req);
   const p = parseLynkWebhook(body);
   const given = (req.headers.get("x-lynk-signature") ?? "").trim();
+  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
+  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
   const diag = {
     method: req.method,
     contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
@@ -252,8 +254,11 @@ async function lynkWebhook(req, env) {
       refId: p.refId == null ? null : typeof p.refId,
       grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
       blockId: p.blockId != null, orderToken: p.orderToken != null,
+      customerPay: p.customerPay == null ? null : typeof p.customerPay,
     },
     signaturePresent: !!given, signatureLength: given.length,
+    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
+    timestampPresent: !!timestamp,
     merchantConfigured: !!env.LYNK_MERCHANT_KEY,
     shape: payloadShape(body).slice(0, 1200),
   };
@@ -263,16 +268,32 @@ async function lynkWebhook(req, env) {
   };
   const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
   const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
-  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given))
+  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given && !givenV2))
     return reply("test", json({ ok: true, test: true }));
   if (!env.LYNK_MERCHANT_KEY)
     return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
   if (!p.messageId || !p.refId || p.grandTotal == null)
     return reply("missing_fields",
       json({ error: "field webhook kurang", diag: { event: diag.event, fields: diag.fields, shape: diag.shape } }, 400));
-  const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
-  if (!timingSafeEqual(expected, given.toLowerCase()))
-    return reply("bad_signature", err(401, "tanda tangan tidak valid"));
+  // V2 resmi: HMAC timestamp+newline+raw body, toleransi 5 menit.
+  // Bila header v2 hadir wajib lolos v2 (tanpa fallback downgrade
+  // ke v1). V1 hanya untuk delivery lama tanpa header v2.
+  let signatureVersion = null;
+  if (givenV2 || timestamp) {
+    if (!(await verifyLynkSignatureV2(timestamp, raw, givenV2, env.LYNK_MERCHANT_KEY)))
+      return reply("bad_signature_v2", err(401, "tanda tangan tidak valid"));
+    signatureVersion = "v2";
+  } else {
+    const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
+    if (!timingSafeEqual(expected, given.toLowerCase()))
+      return reply("bad_signature", err(401, "tanda tangan tidak valid"));
+    signatureVersion = "v1";
+  }
+  diag.signatureVersion = signatureVersion;
+  // Sample Test URL: payment.received bertanda TEST, signed seperti
+  // asli. Jawab 200 sesudah signature lolos, jangan fulfil.
+  if (p.messageTitle === "TEST Webhook POST")
+    return reply("test_signed", json({ ok: true, test: true }));
   if (p.event !== "payment.received" && p.event !== "payment.expired")
     return reply("ignored", json({ ok: true, ignored: p.event }));
   const seen = await env.DB.prepare("SELECT message_id FROM payment_events WHERE message_id=?")
@@ -295,7 +316,7 @@ async function lynkWebhook(req, env) {
   // dikonfigurasi owner. Wajib dibuktikan webhook uji nyata.
   const plan = PLANS[order.plan];
   const expectedBlock = order.plan === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
-  if (Number(p.grandTotal) < plan.priceIdr ||
+  if (Number(p.customerPay ?? p.grandTotal) < plan.priceIdr ||
       (expectedBlock && p.blockId && p.blockId !== expectedBlock)) {
     await record("rejected");
     return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
