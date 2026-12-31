@@ -1,0 +1,90 @@
+      }
+      if (req.method === "POST" && path === "/auth/reset") {
+        const b = await bodyJson(req);
+        if (typeof b?.password !== "string" || b.password.length < PASSWORD_MIN_LENGTH)
+          return err(400, "password tidak valid");
+        const userId = await consumeEmailToken(env, b?.token, "reset");
+        if (!userId) return err(400, "token tidak valid");
+        // Reset password login TIDAK memulihkan passphrase sync.
+        await env.DB.batch([
+          env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
+            .bind(await hashPassword(b.password), userId),
+          env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+            .bind(nowSec(), userId),
+        ]);
+        await audit(env, userId, "password_reset");
+        return json({ ok: true });
+      }
+      // Refund/chargeback: Lynk resmi hanya mendokumentasikan
+      // payment.received/expired, jadi pencabutan manual owner.
+      if (req.method === "POST" && path === "/admin/premium/revoke") {
+        if (!env.ADMIN_TOKEN || !timingSafeEqual(
+          req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN)) return err(401, "ditolak");
+        const b = await bodyJson(req);
+        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b?.orderId ?? "").first();
+        if (!order) return err(404, "order tidak dikenal");
+        await env.DB.batch([
+          env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=?").bind(order.id),
+          env.DB.prepare("UPDATE entitlements SET revoked_at=?,revoke_reason=? WHERE user_id=?")
+            .bind(nowSec(), String(b?.reason ?? "refund").slice(0, 100), order.user_id),
+        ]);
+        await audit(env, order.user_id, "premium_revoked", order.id);
+        return json({ ok: true });
+      }
+
+      const user = await requireUser(req, env);
+      if (!user) return err(401, "belum masuk");
+      if (req.method === "GET" && path === "/me")
+        return json(mePayload(user, await entitlement(env, user.id)));
+      if (req.method === "POST" && path === "/auth/logout") {
+        const token = (req.headers.get("authorization") ?? "").slice(7);
+        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
+          .bind(nowSec(), await sha256Hex(token)).run();
+        return json({ ok: true });
+      }
+      if (req.method === "POST" && path === "/premium/checkout") return checkout(req, env, user);
+      if (req.method === "GET" && path === "/premium/status")
+        return json(premiumStatus(await entitlement(env, user.id)));
+      if (req.method === "PUT" && path === "/sync/session") return syncPut(req, env, user);
+      if (req.method === "GET" && path === "/sync/session") {
+        if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
+        const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?").bind(user.id).first();
+        if (!blob) {
+          const tomb = await env.DB.prepare("SELECT deleted_at FROM sync_tombstones WHERE user_id=?")
+            .bind(user.id).first();
+          return json({ exists: false, deletedAt: tomb?.deleted_at ?? null }, 404);
+        }
+        return json({ exists: true, ciphertext: blob.ciphertext,
+          metadata: JSON.parse(blob.metadata), blobVersion: blob.blob_version,
+          updatedAt: blob.updated_at });
+      }
+      if (req.method === "DELETE" && path === "/sync/session") {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare(
+            "INSERT INTO sync_tombstones(user_id,deleted_at) VALUES(?,?) " +
+            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at"
+          ).bind(user.id, nowSec()),
+        ]);
+        await audit(env, user.id, "sync_deleted");
+        return json({ ok: true, deletedAt: nowSec(),
+          backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
+      }
+      if (req.method === "DELETE" && path === "/account") {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
+          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
+            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
+        ]);
+        await audit(env, user.id, "account_deleted");
+        return json({ ok: true });
+      }
+      return err(404, "tidak dikenal");
+    } catch (e) {
+      return err(500, "kesalahan server");
+    }
+  },
+};

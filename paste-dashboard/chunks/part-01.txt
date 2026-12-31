@@ -1,0 +1,93 @@
+  }
+  if (row.plan === "permanent") {
+    return { premium: true, plan: "permanent", premiumUntil: null,
+      graceUntil: at + OFFLINE_GRACE_DAYS * 86400, checkedAt: at };
+  }
+  const until = row.premium_until ?? 0;
+  const active = until > at;
+  return { premium: active, plan: active ? "monthly" : null,
+    premiumUntil: until || null,
+    graceUntil: active ? Math.min(until, at + OFFLINE_GRACE_DAYS * 86400) : null,
+    checkedAt: at };
+}
+
+// Aktivasi/perpanjangan sesudah pembayaran terverifikasi.
+// Bulanan menumpuk dari akhir masa aktif (bukan dari sekarang)
+// supaya bayar lebih awal tidak membuang sisa hari.
+function applyPlan(row, planId, at = nowSec()) {
+  const plan = PLANS[planId];
+  if (!plan) return null;
+  if (planId === "permanent") return { plan: "permanent", premium_until: null };
+  const base = row && row.plan === "monthly" && row.premium_until > at && !row.revoked_at
+    ? row.premium_until : at;
+  return { plan: "monthly", premium_until: base + plan.durationDays * 86400 };
+}
+
+// Tanda tangan webhook Lynk resmi (FAQ Open API Lynk.id):
+// sha256_hex(str(grandTotal) + str(refId) + str(message_id) + MerchantKey)
+async function lynkSignature(grandTotal, refId, messageId, merchantKey) {
+  return sha256Hex(`${grandTotal}${refId}${messageId}${merchantKey}`);
+}
+
+// Ekstraksi payload webhook. Bentuk persis wajib dicocokkan dengan
+// webhook uji nyata sebelum deploy (gerbang di DEPLOY-CHECKLIST.md);
+// parser ini menerima varian field yang didokumentasikan FAQ.
+function parseLynkWebhook(body) {
+  const data = body?.data ?? body ?? {};
+  const md = data.message_data ?? data.messageData ?? {};
+  const items = data.items ?? md.items ?? body?.items ?? [];
+  const first = Array.isArray(items) ? items[0] ?? {} : {};
+  let utm = first.utm_params ?? first.utmParams ?? data.utm_params ?? {};
+  if (typeof utm === "string") {
+    try { utm = JSON.parse(utm); }
+    catch { utm = Object.fromEntries(new URLSearchParams(utm)); }
+  }
+  return {
+    event: body?.event ?? data.event ?? null,
+    messageId: body?.message_id ?? data.message_id ?? md.message_id ?? null,
+    refId: md.refId ?? data.refId ?? data.order_id ?? body?.refId ?? null,
+    grandTotal: data.grandTotal ?? md.grandTotal ?? body?.grandTotal ?? null,
+    blockId: first.block_id ?? first.blockId ?? first.uuid ?? null,
+    orderToken: utm?.utm_content ?? utm?.content ?? null,
+  };
+}
+
+function validateSyncMetadata(meta) {
+  if (!meta || typeof meta !== "object") return "metadata wajib";
+  if (meta.version !== 1) return "versi tidak dikenal";
+  if (meta.cipher !== "aes-256-gcm" && meta.cipher !== "xchacha20poly1305") return "cipher tidak dikenal";
+  if (typeof meta.salt !== "string" || meta.salt.length < 22 || meta.salt.length > 64) return "salt tidak valid";
+  if (typeof meta.nonce !== "string" || meta.nonce.length < 16 || meta.nonce.length > 64) return "nonce tidak valid";
+  const kdf = meta.kdf ?? {};
+  if (kdf.name === "argon2id") {
+    const m = SYNC_KDF.argon2id;
+    if (!(kdf.memoryKiB >= m.minMemoryKiB && kdf.iterations >= m.minIterations &&
+          kdf.parallelism >= m.minParallelism)) return "argon2id terlalu lemah";
+  } else if (kdf.name === "pbkdf2-sha256") {
+    if (!(kdf.iterations >= SYNC_KDF.pbkdf2Sha256.minIterations)) return "pbkdf2 terlalu lemah";
+  } else return "kdf tidak dikenal";
+  return null;
+}
+
+// ===== src/index.js =====
+// Worker backend Akun & Premium Nodvane.
+// BELUM TERDEPLOY. Tanpa secret lengkap endpoint terkait menjawab
+// 501, bukan berpura-pura jalan. API key Lynk tidak dipakai jalur
+// ini (checkout link + UTM + webhook Merchant Key) dan tidak boleh
+// masuk aplikasi/repo.
+const SESSION_DAYS = 90;
+const json = (obj, status = 200) =>
+  new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+const err = (status, code) => json({ error: code }, status);
+
+async function bodyJson(req) {
+  try { return await req.json(); } catch { return null; }
+}
+async function rateLimit(env, bucket, limit, windowSec = 3600) {
+  const w = Math.floor(nowSec() / windowSec) * windowSec;
+  const row = await env.DB.prepare(
+    "INSERT INTO rate_limits(bucket,window_start,count) VALUES(?,?,1) " +
+    "ON CONFLICT(bucket,window_start) DO UPDATE SET count=count+1 RETURNING count"
+  ).bind(bucket, w).first();
+  return row.count <= limit;
+}

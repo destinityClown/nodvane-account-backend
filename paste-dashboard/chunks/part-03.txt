@@ -1,0 +1,93 @@
+  await audit(env, user.id, "login_email");
+  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+}
+
+// Verifikasi ID token Google RS256 terhadap JWKS Google. aud wajib
+// GOOGLE_CLIENT_ID owner; tanpa itu endpoint tertutup.
+let jwksCache = { at: 0, keys: [] };
+async function googleLogin(req, env) {
+  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
+  const b = await bodyJson(req);
+  const parts = String(b?.idToken ?? "").split(".");
+  if (parts.length !== 3) return err(400, "token tidak valid");
+  const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
+  let header, payload;
+  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return err(400, "token tidak valid"); }
+  if (header.alg !== "RS256" || payload.aud !== env.GOOGLE_CLIENT_ID ||
+      !["accounts.google.com", "https://accounts.google.com"].includes(payload.iss) ||
+      payload.exp <= nowSec() || payload.email_verified !== true) return err(401, "token ditolak");
+  if (Date.now() - jwksCache.at > 3600e3) {
+    const r = await fetch("https://www.googleapis.com/oauth2/v3/certs");
+    if (!r.ok) return err(502, "jwks google gagal");
+    jwksCache = { at: Date.now(), keys: (await r.json()).keys ?? [] };
+  }
+  const jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  if (!jwk) return err(401, "kunci google tidak dikenal");
+  const key = await crypto.subtle.importKey("jwk", jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key,
+    base64UrlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  if (!ok) return err(401, "tanda tangan google tidak valid");
+  const email = normalizeEmail(payload.email);
+  if (!email || !payload.sub) return err(401, "token ditolak");
+  let ident = await env.DB.prepare(
+    "SELECT user_id FROM identities WHERE provider='google' AND subject=?").bind(payload.sub).first();
+  let user;
+  if (ident) {
+    user = await env.DB.prepare("SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
+      .bind(ident.user_id).first();
+    if (!user) return err(401, "akun tidak aktif");
+  } else {
+    // Penautan hanya ke akun email yang SUDAH terverifikasi. Akun
+    // email belum terverifikasi tidak digabung diam-diam.
+    user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL")
+      .bind(email).first();
+    if (user && !user.email_verified_at) return err(409, "email terdaftar belum terverifikasi");
+    if (!user) {
+      user = { id: randomId(), email, email_verified_at: nowSec() };
+      await env.DB.prepare(
+        "INSERT INTO users(id,email,email_verified_at,created_at) VALUES(?,?,?,?)"
+      ).bind(user.id, email, nowSec(), nowSec()).run();
+    }
+    await env.DB.prepare(
+      "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
+    ).bind(payload.sub, user.id, nowSec()).run();
+  }
+  const token = await createSession(env, user.id);
+  await audit(env, user.id, "login_google");
+  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+}
+
+async function checkout(req, env, user) {
+  const b = await bodyJson(req);
+  const plan = PLANS[b?.plan];
+  if (!plan) return err(400, "plan tidak dikenal");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const base = plan.id === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
+  if (!base || !env.LYNK_MERCHANT_KEY) return err(501, "pembayaran belum dikonfigurasi");
+  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
+  const orderId = randomToken(18);
+  await env.DB.prepare(
+    "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
+  ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+  const url = new URL(base);
+  url.searchParams.set("utm_source", "nodvane");
+  url.searchParams.set("utm_content", orderId);
+  await audit(env, user.id, "checkout_create", plan.id);
+  return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr, checkoutUrl: url.toString() });
+}
+
+async function lynkWebhook(req, env) {
+  if (!env.LYNK_MERCHANT_KEY) return err(501, "webhook belum dikonfigurasi");
+  const body = await bodyJson(req);
+  if (!body) return err(400, "body tidak valid");
+  const p = parseLynkWebhook(body);
+  // Test URL Lynk: jawab 200 tanpa mengubah apa pun.
+  if (p.event === "test_event" || body.event === "test_event") return json({ ok: true, test: true });
+  if (!p.messageId || !p.refId || p.grandTotal == null) return err(400, "field webhook kurang");
+  const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
+  const given = req.headers.get("x-lynk-signature") ?? "";
+  if (!timingSafeEqual(expected, given.toLowerCase())) return err(401, "tanda tangan tidak valid");
+  if (p.event !== "payment.received" && p.event !== "payment.expired")
+    return json({ ok: true, ignored: p.event });
+  const seen = await env.DB.prepare("SELECT message_id FROM payment_events WHERE message_id=?")

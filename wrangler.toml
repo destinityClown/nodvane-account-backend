@@ -1,0 +1,27 @@
+# Worker backend Akun & Premium Nodvane — BELUM TERDEPLOY.
+# Deploy hanya sesudah gerbang DEPLOY-CHECKLIST.md lolos bukti.
+name = "nodvane-account"
+main = "src/index.js"
+workers_dev = true
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nodvane-account"
+# Isi setelah `wrangler d1 create nodvane-account` oleh owner:
+database_id = "6b27a68e-d95e-48ca-88f3-82b00b4b4b92"
+
+[vars]
+# Bukan secret. Isi dari produk Lynk owner + Google Cloud owner.
+# GOOGLE_CLIENT_ID = ""
+# LYNK_CHECKOUT_URL_MONTHLY = ""     produk Rp9.000 / 30 hari
+# LYNK_CHECKOUT_URL_PERMANENT = ""   produk Rp49.000 permanen
+# LYNK_BLOCK_MONTHLY = ""
+# LYNK_BLOCK_PERMANENT = ""
+# MAIL_FROM = ""
+
+# Secret via `wrangler secret put`, TIDAK di repo/APK/chat:
+# - LYNK_MERCHANT_KEY   dari Settings > Integrations > Webhook Lynk
+# - RESEND_API_KEY      email verifikasi/reset (atau adapter lain)
+# - ADMIN_TOKEN         pencabutan Premium manual refund
+# API key Lynk TIDAK dibutuhkan jalur checkout-link ini.

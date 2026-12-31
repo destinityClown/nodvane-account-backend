@@ -1,0 +1,60 @@
+# Model ancaman Akun & Premium Nodvane (31 Des 2026)
+
+Keputusan Limes yang dikunci: login Google+email, Premium via akun
+tanpa kode (Rp9.000/30 hari, Rp49.000 permanen), sync sesi Muse
+fitur pilihan mati bawaan hanya sesi bukan chat, passphrase
+terpisah hilang tidak pulih, lima kunci tampilan tetap Premium,
+tenggang offline 7 hari, email disamarkan.
+
+## Aset
+1. Sesi Muse pengguna (paling sensitif: membuka akun Muse).
+2. Akun Nodvane + status Premium.
+3. Uang pembayaran Lynk.
+
+## Ancaman dan jawaban
+- Pengambilalihan ganda: akun Nodvane bocor memberi Premium +
+  ciphertext sesi. Ciphertext diserang offline tanpa batas server.
+  Jawaban: enkripsi di HP (AES-256-GCM/XChaCha20-Poly1305),
+  passphrase terpisah dari login, KDF minimum ditegakkan server
+  pada metadata (Argon2id 64MiB/t3 atau PBKDF2-SHA256 600k),
+  peringatan UI sebelum menyalakan, passphrase minimum di aplikasi
+  (wajib ditegakkan sisi aplikasi, belum terbukti), unduh blob
+  dibatasi laju + audit. Sisa risiko: passphrase lemah tetap bisa
+  ditebak offline. Tidak bisa dihilangkan, hanya dinyatakan.
+- Server/DB bocor: isi DB = hash password PBKDF2 600k, hash token
+  sesi/email, ciphertext sesi, status Premium, order. Tidak ada
+  sesi polos, passphrase, password polos, API key Lynk.
+- Webhook palsu: tanda tangan resmi Lynk
+  sha256(grandTotal+refId+message_id+MerchantKey) diverifikasi
+  timing-safe, order dicocokkan token buram utm_content, jumlah di
+  bawah snapshot harga ditolak, block produk dicocokkan bila
+  dikonfigurasi, message_id dedup idempoten, order refund tidak
+  hidup lagi. Sisa: bentuk payload persis + grandTotal memuat fee
+  atau tidak BELUM terbukti; wajib webhook uji nyata sebelum deploy.
+- Refund/chargeback: FAQ resmi Lynk hanya mendokumentasikan
+  payment.received + payment.expired. Pencabutan manual owner via
+  /admin/premium/revoke + audit. Jangan janjikan otomatis.
+- Login: rate limit per email, jawaban register/reset seragam
+  (anti oracle), email wajib terverifikasi sebelum Premium/sync,
+  penautan Google hanya ke email terverifikasi, reset password
+  mencabut semua sesi dan TIDAK memulihkan passphrase.
+- Hapus sync: baris blob dihapus dari DB hidup + tombstone,
+  GET sesudahnya 404. Cadangan D1 Time Travel (free 7 hari)
+  kedaluwarsa sendiri; penghapusan instan dari cadangan tidak
+  dijanjikan. Wajib uji hapus->unduh lagi sesudah deploy.
+- Offline/server mati: aplikasi boleh memakai status Premium
+  terakhir maks 7 hari dari cek online terakhir (graceUntil),
+  bulanan tidak melewati premiumUntil. Cache bukan Premium
+  selamanya; sesudah tenggang wajib cek online.
+- CPU Workers Free 10ms: PBKDF2 600k di server berisiko kena
+  limit saat login beruntun. Gerbang: uji beban login di akun
+  nyata; bila gagal, Workers Paid ($5/bln) atau turunkan iterasi
+  dengan keputusan tertulis. Jangan diam-diam melemahkan.
+- Kuota free: 100k request/hari akun, D1 5jt baca/100k tulis
+  per hari. Cukup awal 1000 pengguna (dugaan, bukan bukti);
+  pantau, upgrade sebelum jebol.
+
+## Yang tidak dilindungi
+HP pengguna yang sudah dikuasai penyerang, passphrase yang
+dibagikan pengguna, akun Google/email pengguna yang diambil alih
+di penyedianya, sesi Muse yang dicabut Meta.
