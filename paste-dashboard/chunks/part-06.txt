@@ -1,0 +1,99 @@
+        checkoutUrl: url.toString(), reused: true });
+    }
+    if (pending) await env.DB.prepare(
+      "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+      .bind(pending.id).run();
+  }
+  const orderId = randomToken(18);
+  await env.DB.prepare(
+    "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
+  ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+  const url = new URL(base);
+  url.searchParams.set("utm_source", "nodvane");
+  url.searchParams.set("utm_content", orderId);
+  await audit(env, user.id, "checkout_create", plan.id);
+  return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr, checkoutUrl: url.toString() });
+}
+
+// Body webhook dibaca longgar: JSON, form-urlencoded, atau kosong.
+// Ping Test URL Lynk tidak membawa X-Lynk-Signature dan bentuk
+// payload-nya tidak didokumentasikan FAQ resmi (hanya wajib balas
+// 200), jadi ping dikenali dari event test ATAU ketiadaan total
+// field pembayaran + signature. Ping tidak mengubah apa pun.
+// Event pembayaran tetap wajib field lengkap + signature resmi.
+async function webhookBody(req) {
+  const declared = Number(req.headers.get("content-length") ?? 0);
+  if (declared > WEBHOOK_BODY_MAX_BYTES) throw new HttpError(413, "body terlalu besar");
+  const text = await req.text().catch(() => "");
+  if (new TextEncoder().encode(text).length > WEBHOOK_BODY_MAX_BYTES)
+    throw new HttpError(413, "body terlalu besar");
+  const meta = { bodyChars: text.length, parse: "empty" };
+  if (!text.trim()) return { body: {}, meta, raw: text };
+  try {
+    const v = JSON.parse(text);
+    meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
+    return { body: v && typeof v === "object" ? v : {}, meta, raw: text };
+  } catch {
+    meta.parse = "form";
+    return { body: Object.fromEntries(new URLSearchParams(text)), meta, raw: text };
+  }
+}
+const LYNK_TEST_EVENTS = new Set(
+  ["test_event", "test", "ping", "test.ping", "webhook.test", "webhook_test"]);
+
+// Diagnostik webhook: bentuk payload saja (nama field/tipe/panjang,
+// kehadiran field, panjang signature) — nilai payload, email,
+// token, dan signature tidak pernah dicatat. Masuk console log
+// (Workers Logs) + audit_log D1 (action lynk_webhook_diag,
+// dibatasi 120/jam supaya endpoint publik tidak mengisi DB).
+// Kegagalan pencatatan tidak boleh menggagalkan webhook.
+async function logWebhookDiag(env, diag) {
+  try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
+  try {
+    if (await rateLimit(env, "lynk-diag", 120))
+      await env.DB.prepare(
+        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
+      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
+  } catch {}
+}
+
+async function lynkWebhook(req, env) {
+  const { body, meta, raw } = await webhookBody(req);
+  const p = parseLynkWebhook(body);
+  const given = (req.headers.get("x-lynk-signature") ?? "").trim();
+  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
+  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
+  const diag = {
+    method: req.method,
+    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
+    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
+    ...meta,
+    event: safeEventName(p.event),
+    fields: {
+      messageId: p.messageId == null ? null : typeof p.messageId,
+      refId: p.refId == null ? null : typeof p.refId,
+      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
+      blockId: p.blockId != null, orderToken: p.orderToken != null,
+      customerPay: p.customerPay == null ? null : typeof p.customerPay,
+    },
+    signaturePresent: !!given, signatureLength: given.length,
+    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
+    timestampPresent: !!timestamp,
+    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
+    shape: payloadShape(body).slice(0, 1200),
+  };
+  const reply = async (outcome, response) => {
+    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
+    return response;
+  };
+  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
+  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
+  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given && !givenV2))
+    return reply("test", json({ ok: true, test: true }));
+  if (!env.LYNK_MERCHANT_KEY)
+    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
+  if (!p.messageId || !p.refId || p.grandTotal == null)
+    return reply("missing_fields",
+      json({ error: "field webhook kurang", diag: { event: diag.event, fields: diag.fields, shape: diag.shape } }, 400));
+  // V2 resmi: HMAC timestamp+newline+raw body, toleransi 5 menit.
+  // Bila header v2 hadir wajib lolos v2 (tanpa fallback downgrade

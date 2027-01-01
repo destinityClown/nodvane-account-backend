@@ -1,90 +1,96 @@
-      }
-      if (req.method === "POST" && path === "/auth/reset") {
-        const b = await bodyJson(req);
-        if (typeof b?.password !== "string" || b.password.length < PASSWORD_MIN_LENGTH)
-          return err(400, "password tidak valid");
-        const userId = await consumeEmailToken(env, b?.token, "reset");
-        if (!userId) return err(400, "token tidak valid");
-        // Reset password login TIDAK memulihkan passphrase sync.
-        await env.DB.batch([
-          env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
-            .bind(await hashPassword(b.password), userId),
-          env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
-            .bind(nowSec(), userId),
-        ]);
-        await audit(env, userId, "password_reset");
-        return json({ ok: true });
-      }
-      // Refund/chargeback: Lynk resmi hanya mendokumentasikan
-      // payment.received/expired, jadi pencabutan manual owner.
-      if (req.method === "POST" && path === "/admin/premium/revoke") {
-        if (!env.ADMIN_TOKEN || !timingSafeEqual(
-          req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN)) return err(401, "ditolak");
-        const b = await bodyJson(req);
-        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b?.orderId ?? "").first();
-        if (!order) return err(404, "order tidak dikenal");
-        await env.DB.batch([
-          env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=?").bind(order.id),
-          env.DB.prepare("UPDATE entitlements SET revoked_at=?,revoke_reason=? WHERE user_id=?")
-            .bind(nowSec(), String(b?.reason ?? "refund").slice(0, 100), order.user_id),
-        ]);
-        await audit(env, order.user_id, "premium_revoked", order.id);
-        return json({ ok: true });
-      }
-
-      const user = await requireUser(req, env);
-      if (!user) return err(401, "belum masuk");
-      if (req.method === "GET" && path === "/me")
-        return json(mePayload(user, await entitlement(env, user.id)));
-      if (req.method === "POST" && path === "/auth/logout") {
-        const token = (req.headers.get("authorization") ?? "").slice(7);
-        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
-          .bind(nowSec(), await sha256Hex(token)).run();
-        return json({ ok: true });
-      }
-      if (req.method === "POST" && path === "/premium/checkout") return checkout(req, env, user);
-      if (req.method === "GET" && path === "/premium/status")
-        return json(premiumStatus(await entitlement(env, user.id)));
-      if (req.method === "PUT" && path === "/sync/session") return syncPut(req, env, user);
-      if (req.method === "GET" && path === "/sync/session") {
-        if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
-        const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?").bind(user.id).first();
-        if (!blob) {
-          const tomb = await env.DB.prepare("SELECT deleted_at FROM sync_tombstones WHERE user_id=?")
-            .bind(user.id).first();
-          return json({ exists: false, deletedAt: tomb?.deleted_at ?? null }, 404);
-        }
-        return json({ exists: true, ciphertext: blob.ciphertext,
-          metadata: JSON.parse(blob.metadata), blobVersion: blob.blob_version,
-          updatedAt: blob.updated_at });
-      }
-      if (req.method === "DELETE" && path === "/sync/session") {
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
-          env.DB.prepare(
-            "INSERT INTO sync_tombstones(user_id,deleted_at) VALUES(?,?) " +
-            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at"
-          ).bind(user.id, nowSec()),
-        ]);
-        await audit(env, user.id, "sync_deleted");
-        return json({ ok: true, deletedAt: nowSec(),
-          backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
-      }
-      if (req.method === "DELETE" && path === "/account") {
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
-          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
-            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
-        ]);
-        await audit(env, user.id, "account_deleted");
-        return json({ ok: true });
-      }
-      return err(404, "tidak dikenal");
-    } catch (e) {
-      return err(500, "kesalahan server");
+  const parts = b.idToken.split(".");
+  if (parts.length !== 3) return err(400, "token tidak valid");
+  const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
+  let header, payload;
+  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return err(400, "token tidak valid"); }
+  if (header.alg !== "RS256" || payload.aud !== env.GOOGLE_CLIENT_ID ||
+      !["accounts.google.com", "https://accounts.google.com"].includes(payload.iss) ||
+      payload.exp <= nowSec() || payload.email_verified !== true) return err(401, "token ditolak");
+  // kid tak dikenal pada cache segar = rotasi kunci Google: refresh
+  // JWKS SEKALI lalu cari lagi. Fetch timeout -> 502 jujur.
+  const fetchJwks = async () => {
+    try {
+      const r = await fetchWithTimeout(env, "https://www.googleapis.com/oauth2/v3/certs");
+      if (!r.ok) return false;
+      const data = await r.json();
+      if (!Array.isArray(data?.keys)) return false;
+      jwksCache = { at: Date.now(), keys: data.keys.slice(0, 32) };
+      return true;
+    } catch { return false; }
+  };
+  let refreshed = false;
+  if (Date.now() - jwksCache.at > 3600e3) {
+    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    refreshed = true;
+  }
+  let jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  if (!jwk && !refreshed) {
+    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) return err(401, "kunci google tidak dikenal");
+  let ok = false;
+  try {
+    const key = await crypto.subtle.importKey("jwk", jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key,
+      base64UrlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  } catch { return err(401, "tanda tangan google tidak valid"); }
+  if (!ok) return err(401, "tanda tangan google tidak valid");
+  const email = normalizeEmail(payload.email);
+  if (!email || !payload.sub) return err(401, "token ditolak");
+  let ident = await env.DB.prepare(
+    "SELECT user_id FROM identities WHERE provider='google' AND subject=?").bind(payload.sub).first();
+  let user;
+  if (ident) {
+    user = await env.DB.prepare("SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
+      .bind(ident.user_id).first();
+    if (!user) return err(401, "akun tidak aktif");
+  } else {
+    // Penautan hanya ke akun email yang SUDAH terverifikasi. Akun
+    // email belum terverifikasi tidak digabung diam-diam.
+    user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL")
+      .bind(email).first();
+    if (user && !user.email_verified_at) return err(409, "email terdaftar belum terverifikasi");
+    if (!user) {
+      user = { id: randomId(), email, email_verified_at: nowSec() };
+      await env.DB.prepare(
+        "INSERT INTO users(id,email,email_verified_at,created_at) VALUES(?,?,?,?)"
+      ).bind(user.id, email, nowSec(), nowSec()).run();
     }
-  },
-};
+    await env.DB.prepare(
+      "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
+    ).bind(payload.sub, user.id, nowSec()).run();
+  }
+  const token = await createSession(env, user.id);
+  await audit(env, user.id, "login_google");
+  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+}
+
+async function checkout(req, env, user) {
+  const b = await bodyJson(req);
+  const plan = PLANS[b?.plan];
+  if (!plan) return err(400, "plan tidak dikenal");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const base = plan.id === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
+  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
+  // memblokir plan yang sudah siap.
+  if (!planCheckoutReady(env, plan.id) || !base)
+    return err(501, "pembayaran belum dikonfigurasi");
+  const currentEnt = await entitlement(env, user.id);
+  // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
+  if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
+    return err(409, "Premium permanen sudah aktif");
+  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
+  if (plan.id === "permanent") {
+    // Order permanen pending yang masih hidup dipakai ulang, bukan
+    // order kedua yang bisa ikut terbayar. Pending kedaluwarsa
+    // ditutup lalu order baru dibuat.
+    const pending = await env.DB.prepare(
+      "SELECT * FROM orders WHERE user_id=? AND plan='permanent' AND status='pending' " +
+      "ORDER BY created_at DESC LIMIT 1").bind(user.id).first();
+    if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC) {
+      const url = new URL(base);
+      url.searchParams.set("utm_source", "nodvane");
+      url.searchParams.set("utm_content", pending.id);
+      return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,

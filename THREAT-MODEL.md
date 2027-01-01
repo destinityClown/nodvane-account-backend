@@ -24,18 +24,28 @@ tenggang offline 7 hari, email disamarkan.
 - Server/DB bocor: isi DB = hash password PBKDF2 600k, hash token
   sesi/email, ciphertext sesi, status Premium, order. Tidak ada
   sesi polos, passphrase, password polos, API key Lynk.
-- Webhook palsu: tanda tangan resmi Lynk
-  sha256(grandTotal+refId+message_id+MerchantKey) diverifikasi
-  timing-safe, order dicocokkan token buram utm_content, jumlah di
-  bawah snapshot harga ditolak, block produk dicocokkan bila
-  dikonfigurasi, message_id dedup idempoten, order refund tidak
-  hidup lagi. Sisa: bentuk payload persis + grandTotal memuat fee
-  atau tidak BELUM terbukti; wajib webhook uji nyata sebelum deploy.
+- Webhook palsu: tanda tangan resmi Lynk (v2 HMAC timestamp+body,
+  v1 sha256 grandTotal+refId+message_id+MerchantKey untuk delivery
+  lama) diverifikasi timing-safe, order dicocokkan token buram
+  utm_content, jumlah di bawah snapshot harga/bukan angka ditolak,
+  blockId wajib hadir dan cocok bila block plan terkonfigurasi,
+  hanya order pending segar milik user aktif yang diaktifkan
+  (paid=duplicate, refunded/expired/user terhapus ditolak),
+  message_id applied tidak mengaktifkan dua kali sedangkan event
+  rejected boleh diproses ulang sesudah payload/konfigurasi benar.
+  Terbukti: webhook Test URL Lynk resmi berhasil (31 Des 2026).
+  Sisa: payload pembayaran nyata + grandTotal memuat fee atau
+  tidak BELUM terbukti; wajib uji pembayaran nyata nominal plan.
 - Refund/chargeback: FAQ resmi Lynk hanya mendokumentasikan
   payment.received + payment.expired. Pencabutan manual owner via
-  /admin/premium/revoke + audit. Jangan janjikan otomatis.
+  /admin/premium/revoke (rate limit token salah + panggilan sah,
+  hanya order paid, idempoten) + audit; entitlement dihitung ulang
+  dari order paid tersisa, bukan dicabut total. Jangan janjikan
+  otomatis.
 - Login: rate limit per email, jawaban register/reset seragam
-  (anti oracle), email wajib terverifikasi sebelum Premium/sync,
+  (anti oracle), register ulang akun belum terverifikasi tidak
+  menimpa password (anti pre-hijack, hanya kode baru ke pemilik
+  email), email wajib terverifikasi sebelum Premium/sync,
   penautan Google hanya ke email terverifikasi, reset password
   mencabut semua sesi dan TIDAK memulihkan passphrase.
 - Hapus sync: baris blob dihapus dari DB hidup + tombstone,

@@ -1,0 +1,76 @@
+  // ke v1). V1 hanya untuk delivery lama tanpa header v2.
+  let signatureVersion = null;
+  if (givenV2 || timestamp) {
+    if (!(await verifyLynkSignatureV2(timestamp, raw, givenV2, env.LYNK_MERCHANT_KEY)))
+      return reply("bad_signature_v2", err(401, "tanda tangan tidak valid"));
+    signatureVersion = "v2";
+  } else {
+    const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
+    if (!timingSafeEqual(expected, given.toLowerCase()))
+      return reply("bad_signature", err(401, "tanda tangan tidak valid"));
+    signatureVersion = "v1";
+  }
+  diag.signatureVersion = signatureVersion;
+  // Sample Test URL: payment.received bertanda TEST, signed seperti
+  // asli. Jawab 200 sesudah signature lolos, jangan fulfil.
+  if (p.messageTitle === "TEST Webhook POST")
+    return reply("test_signed", json({ ok: true, test: true }));
+  if (p.event !== "payment.received" && p.event !== "payment.expired")
+    return reply("ignored", json({ ok: true, ignored: p.event }));
+  // Event rejected BUKAN duplicate permanen: delivery ulang dengan
+  // payload/konfigurasi yang sudah benar diproses lagi. Applied /
+  // duplicate tetap duplicate, aktivasi tidak pernah dua kali
+  // (gerbang status order paid di bawah).
+  const seen = await env.DB.prepare("SELECT result FROM payment_events WHERE message_id=?")
+    .bind(String(p.messageId)).first();
+  if (seen && seen.result !== "rejected")
+    return reply("duplicate", json({ ok: true, duplicate: true }));
+  const order = p.orderToken
+    ? await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(p.orderToken).first() : null;
+  const record = (result) => env.DB.prepare(
+    "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
+    "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
+    "result=excluded.result,received_at=excluded.received_at"
+  ).bind(String(p.messageId), order?.id ?? null, p.event, result, nowSec()).run();
+  if (!order) { await record("rejected"); return reply("rejected_order", err(422, "order tidak dikenal")); }
+  if (p.event === "payment.expired") {
+    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+      .bind(order.id).run();
+    await record("applied");
+    return reply("expired_applied", json({ ok: true }));
+  }
+  // Fail-closed: hanya order pending segar milik user aktif yang
+  // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
+  // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
+  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
+  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
+  if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }
+  if (order.status !== "pending") { await record("rejected"); return reply("rejected_status", err(422, "status order tidak dikenal")); }
+  if (nowSec() - order.created_at > ORDER_PENDING_TTL_SEC) {
+    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'").bind(order.id).run();
+    await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
+  }
+  const owner = await env.DB.prepare(
+    "SELECT id FROM users WHERE id=? AND deleted_at IS NULL").bind(order.user_id).first();
+  if (!owner) { await record("rejected"); return reply("rejected_user_deleted", err(422, "akun tidak aktif")); }
+  // Jumlah: grandTotal bisa memuat fee; customerPay/grandTotal di
+  // bawah harga snapshot atau bukan angka wajib ditolak. Block id
+  // wajib hadir DAN cocok bila block plan terkonfigurasi.
+  const expectedBlock = order.plan === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
+  const amount = Number(p.customerPay ?? p.grandTotal);
+  if (!Number.isFinite(amount) || amount < order.price_idr ||
+      (expectedBlock && p.blockId !== expectedBlock)) {
+    await record("rejected");
+    return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
+  }
+  const next = applyPlan(await entitlement(env, order.user_id), order.plan);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=? WHERE id=? AND status='pending'")
+      .bind(String(p.refId), nowSec(), order.id),
+    env.DB.prepare(
+      "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
+      "VALUES(?,?,?,NULL,NULL,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
+      "premium_until=excluded.premium_until,revoked_at=NULL,revoke_reason=NULL,updated_at=excluded.updated_at"
+    ).bind(order.user_id, next.plan, next.premium_until, nowSec()),
+    env.DB.prepare(
+      "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +

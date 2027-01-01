@@ -1,0 +1,40 @@
+      if (req.method === "DELETE" && path === "/sync/session") {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare(
+            "INSERT INTO sync_tombstones(user_id,deleted_at) VALUES(?,?) " +
+            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at"
+          ).bind(user.id, nowSec()),
+        ]);
+        await audit(env, user.id, "sync_deleted");
+        return json({ ok: true, deletedAt: nowSec(),
+          backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
+      }
+      if (req.method === "DELETE" && path === "/account") {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
+          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
+            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
+        ]);
+        await audit(env, user.id, "account_deleted");
+        return json({ ok: true });
+      }
+      return err(404, "tidak dikenal");
+    } catch (e) {
+      if (e instanceof HttpError) return err(e.status, e.code);
+      return err(500, "kesalahan server");
+    }
+}
+
+export default {
+  async fetch(req, env) {
+    try { return withCors(req, await handle(req, env)); }
+    catch (e) {
+      if (e instanceof HttpError) return withCors(req, err(e.status, e.code));
+      return withCors(req, err(500, "kesalahan server"));
+    }
+  },
+};

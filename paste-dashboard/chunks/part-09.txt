@@ -1,0 +1,81 @@
+          return err(429, "terlalu sering");
+        if (!env.ADMIN_TOKEN || !timingSafeEqual(
+          req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN)) {
+          await rateLimit(env, `admin-fail:${ip}`, Number.MAX_SAFE_INTEGER);
+          return err(401, "ditolak");
+        }
+        if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
+        const b = await bodyJson(req);
+        if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
+          return err(400, "orderId wajib");
+        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
+        if (!order) return err(404, "order tidak dikenal");
+        // Hanya order paid yang bisa di-refund. Refunded = idempoten.
+        // Pending/expired ditolak tanpa mengubah entitlement.
+        if (order.status !== "paid" && order.status !== "refunded")
+          return err(409, "order belum paid");
+        const alreadyRefunded = order.status === "refunded";
+        if (!alreadyRefunded)
+          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
+            .bind(order.id).run();
+        // Entitlement dihitung ulang dari order paid tersisa:
+        // refund satu bulanan tidak mencabut bulanan lain, refund
+        // permanen jatuh kembali ke bulanan yang masih paid.
+        const paidOrders = await env.DB.prepare(
+          "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
+          "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
+        const next = recomputeEntitlement(paidOrders.results ?? paidOrders);
+        const reason = String(b?.reason ?? "refund").slice(0, 100);
+        await env.DB.prepare(
+          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
+          "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
+          "premium_until=excluded.premium_until,revoked_at=excluded.revoked_at," +
+          "revoke_reason=excluded.revoke_reason,updated_at=excluded.updated_at"
+        ).bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
+          next ? null : nowSec(), next ? null : reason, nowSec()).run();
+        if (!alreadyRefunded) await audit(env, order.user_id, "premium_revoked", order.id);
+        return json({ ok: true, alreadyRefunded,
+          ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
+      }
+
+      const user = await requireUser(req, env);
+      if (!user) return err(401, "belum masuk");
+      if (req.method === "GET" && path === "/me")
+        return json(mePayload(user, await entitlement(env, user.id)));
+      if (req.method === "POST" && path === "/auth/logout") {
+        const token = (req.headers.get("authorization") ?? "").slice(7);
+        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
+          .bind(nowSec(), await sha256Hex(token)).run();
+        return json({ ok: true });
+      }
+      if (req.method === "POST" && path === "/premium/checkout") return await checkout(req, env, user);
+      if (req.method === "GET" && path === "/premium/status")
+        return json(premiumStatus(await entitlement(env, user.id)));
+      const orderMatch = req.method === "GET" &&
+        path.match(/^\/premium\/orders\/([^/]+)$/);
+      if (orderMatch) {
+        // Hanya order milik sendiri; order orang lain = 404 sama
+        // seperti tidak ada (bukan oracle).
+        let orderId = orderMatch[1];
+        try { orderId = decodeURIComponent(orderId); } catch {}
+        const order = orderId.length <= 128 && await env.DB.prepare(
+          "SELECT * FROM orders WHERE id=? AND user_id=?").bind(orderId, user.id).first();
+        if (!order) return err(404, "order tidak dikenal");
+        const { status, reason } = orderStatusReason(order);
+        return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
+          status, reason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
+          200, NO_STORE);
+      }
+      if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
+      if (req.method === "GET" && path === "/sync/session") {
+        if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
+        const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?").bind(user.id).first();
+        if (!blob) {
+          const tomb = await env.DB.prepare("SELECT deleted_at FROM sync_tombstones WHERE user_id=?")
+            .bind(user.id).first();
+          return json({ exists: false, deletedAt: tomb?.deleted_at ?? null }, 404);
+        }
+        return json({ exists: true, ciphertext: blob.ciphertext,
+          metadata: JSON.parse(blob.metadata), blobVersion: blob.blob_version,
+          updatedAt: blob.updated_at });
+      }

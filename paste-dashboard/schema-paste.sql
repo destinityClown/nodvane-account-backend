@@ -1,7 +1,10 @@
 -- Nodvane D1 schema — paste di Cloudflare dashboard: D1 > database nodvane-account > Console > paste > Execute.
 -- Jalankan SEKALI pada database kosong. Binding Worker harus bernama DB.
+-- DIHASILKAN MEKANIS dari schema.sql oleh scripts/build-paste.mjs. JANGAN edit manual.
 
--- D1 backend Akun & Premium Nodvane. Belum diterapkan ke mana pun.
+-- D1 backend Akun & Premium Nodvane. Terdeploy: Worker + D1
+-- nodvane-account live; /auth/config live google/email/checkout
+-- masih false (1 Jan 2027), pembayaran nyata belum teruji.
 -- Prinsip: server tidak menyimpan sesi Muse polos, passphrase,
 -- password polos, token sesi polos, atau API key Lynk.
 

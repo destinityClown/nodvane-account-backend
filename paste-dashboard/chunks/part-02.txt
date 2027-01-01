@@ -1,93 +1,100 @@
-async function audit(env, userId, action, detail = "") {
-  await env.DB.prepare("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(?,?,?,?)")
-    .bind(userId, action, String(detail).slice(0, 200), nowSec()).run();
-}
-async function createSession(env, userId) {
-  const token = randomToken(32);
-  await env.DB.prepare(
-    "INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)"
-  ).bind(await sha256Hex(token), userId, nowSec(), nowSec() + SESSION_DAYS * 86400).run();
-  return token;
-}
-async function requireUser(req, env) {
-  const auth = req.headers.get("authorization") ?? "";
-  if (!auth.startsWith("Bearer ")) return null;
-  const row = await env.DB.prepare(
-    "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id " +
-    "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.deleted_at IS NULL"
-  ).bind(await sha256Hex(auth.slice(7)), nowSec()).first();
-  return row ?? null;
-}
-async function entitlement(env, userId) {
-  return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
-}
-function mePayload(user, ent) {
-  return { emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
-    ...premiumStatus(ent) };
-}
-
-// Email transaksional: adapter Resend hanya bila secret owner terisi.
-// Tanpa itu token tidak bocor ke respons (kecuali ALLOW_DEV_TOKENS=1
-// di lingkungan uji lokal, jangan pernah di produksi).
-async function sendEmailToken(env, email, purpose, token) {
-  if (env.ALLOW_DEV_TOKENS === "1") return { devToken: token };
-  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return null;
-  const subject = purpose === "verify" ? "Verifikasi email Nodvane" : "Reset password Nodvane";
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
-    body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject,
-      text: `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.` }),
+  let items = md.items ?? data.items ?? root.items ?? [];
+  if (typeof items === "string") items = asObject(items);
+  if (items && !Array.isArray(items)) items = [items];
+  const itemList = (Array.isArray(items) ? items : []).map(asObject);
+  const withUtm = itemList.find((it) => {
+    const u = asObject(it.utm_params ?? it.utmParams ?? it.utm);
+    return u.utm_content ?? u.content;
   });
-  return res.ok ? {} : null;
-}
-async function issueEmailToken(env, user, purpose) {
-  const token = randomToken(24);
-  await env.DB.prepare(
-    "INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)"
-  ).bind(await sha256Hex(token), user.id, purpose, nowSec() + 3600).run();
-  return sendEmailToken(env, user.email, purpose, token);
-}
-
-async function register(req, env) {
-  const b = await bodyJson(req);
-  const email = normalizeEmail(b?.email);
-  if (!email || typeof b?.password !== "string" || b.password.length < PASSWORD_MIN_LENGTH)
-    return err(400, "email/password tidak valid");
-  if (!(await rateLimit(env, `register:${email}`, 5))) return err(429, "terlalu sering");
-  const existing = await env.DB.prepare("SELECT id FROM users WHERE email=?").bind(email).first();
-  // Jawaban sama untuk email terdaftar: jangan jadi oracle akun.
-  if (existing) return json({ ok: true, emailDelivery: "queued" }, 202);
-  const user = { id: randomId(), email };
-  await env.DB.prepare(
-    "INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)"
-  ).bind(user.id, email, await hashPassword(b.password), nowSec()).run();
-  const sent = await issueEmailToken(env, user, "verify");
-  await audit(env, user.id, "register");
-  return json({ ok: true, emailDelivery: sent ? "queued" : "not_configured",
-    ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
+  const first = withUtm ?? itemList[0] ?? {};
+  const utm = asObject(first.utm_params ?? first.utmParams ?? first.utm ??
+    md.utm_params ?? data.utm_params);
+  return {
+    event: normalizeEvent(root.event ?? root.type ?? root.event_type ??
+      data.event ?? data.type ?? data.event_type ?? md.event ?? null),
+    messageId: data.message_id ?? data.messageId ?? data.event_id ??
+      root.message_id ?? root.messageId ?? root.event_id ??
+      md.message_id ?? md.messageId ?? null,
+    messageTitle: data.message_title ?? root.message_title ?? null,
+    refId: md.refId ?? md.ref_id ?? md.reference_id ?? data.refId ??
+      data.ref_id ?? data.reference_id ?? data.order_id ?? data.orderId ??
+      data.transaction_id ?? data.invoice_id ??
+      root.refId ?? root.ref_id ?? root.order_id ?? null,
+    grandTotal: totals.grandTotal ?? totals.grand_total ??
+      data.grandTotal ?? data.grand_total ?? md.grandTotal ??
+      md.grand_total ?? root.grandTotal ?? root.grand_total ??
+      data.total ?? md.total ?? null,
+    customerPay: totals.customerPay ?? totals.customer_pay ?? null,
+    blockId: first.uuid ?? first.block_id ?? first.blockId ?? null,
+    orderToken: utm.utm_content ?? utm.content ?? null,
+  };
 }
 
-async function consumeEmailToken(env, token, purpose) {
-  if (typeof token !== "string" || token.length < 16) return null;
-  const hash = await sha256Hex(token);
-  const row = await env.DB.prepare(
-    "SELECT * FROM email_tokens WHERE token_hash=? AND purpose=? AND used_at IS NULL AND expires_at>?"
-  ).bind(hash, purpose, nowSec()).first();
-  if (!row) return null;
-  await env.DB.prepare("UPDATE email_tokens SET used_at=? WHERE token_hash=?")
-    .bind(nowSec(), hash).run();
-  return row.user_id;
+// Bentuk payload untuk diagnostik: nama field + tipe + panjang saja.
+// Nilai TIDAK pernah ikut (email, token, signature, nominal, id
+// semua disembunyikan), jadi aman masuk log/audit.
+const safeKey = (k) => String(k).slice(0, 64).replace(/[^A-Za-z0-9_.-]/g, "?");
+function payloadShape(v, depth = 0) {
+  if (v === null || v === undefined) return "null";
+  if (Array.isArray(v))
+    return `array(${v.length})` + (v.length && depth < 3 ? `[${payloadShape(v[0], depth + 1)}]` : "");
+  if (typeof v === "object") {
+    const keys = Object.keys(v).sort();
+    if (depth >= 3) return `object(${keys.length}keys)`;
+    const shown = keys.slice(0, 32)
+      .map((k) => `${safeKey(k)}:${payloadShape(v[k], depth + 1)}`).join(",");
+    return `{${shown}${keys.length > 32 ? ",…" : ""}}`;
+  }
+  if (typeof v === "string") return `string(${v.length})`;
+  return typeof v; // number | boolean
+}
+function safeEventName(v) {
+  return typeof v === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
 }
 
-async function login(req, env) {
-  const b = await bodyJson(req);
-  const email = normalizeEmail(b?.email);
-  if (!email || typeof b?.password !== "string") return err(400, "tidak valid");
-  if (!(await rateLimit(env, `login:${email}`, 10))) return err(429, "terlalu sering");
-  const user = await env.DB.prepare(
-    "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-  if (!user?.password_hash || !(await verifyPassword(b.password, user.password_hash)))
-    return err(401, "email atau password salah");
-  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
-  const token = await createSession(env, user.id);
+function validateSyncMetadata(meta) {
+  if (!meta || typeof meta !== "object") return "metadata wajib";
+  if (meta.version !== 1) return "versi tidak dikenal";
+  if (meta.cipher !== "aes-256-gcm" && meta.cipher !== "xchacha20poly1305") return "cipher tidak dikenal";
+  if (typeof meta.salt !== "string" || meta.salt.length < 22 || meta.salt.length > 64) return "salt tidak valid";
+  if (typeof meta.nonce !== "string" || meta.nonce.length < 16 || meta.nonce.length > 64) return "nonce tidak valid";
+  const kdf = meta.kdf ?? {};
+  if (kdf.name === "argon2id") {
+    const m = SYNC_KDF.argon2id;
+    if (!(kdf.memoryKiB >= m.minMemoryKiB && kdf.iterations >= m.minIterations &&
+          kdf.parallelism >= m.minParallelism)) return "argon2id terlalu lemah";
+  } else if (kdf.name === "pbkdf2-sha256") {
+    if (!(kdf.iterations >= SYNC_KDF.pbkdf2Sha256.minIterations)) return "pbkdf2 terlalu lemah";
+  } else return "kdf tidak dikenal";
+  return null;
+}
+
+// Worker backend Akun & Premium Nodvane.
+// Terdeploy di Cloudflare (Worker + D1 nodvane-account); konfigurasi
+// google/email/checkout per plan dinyatakan jujur via /auth/config
+// dan endpoint yang belum terkonfigurasi menjawab 501, bukan
+// berpura-pura jalan. API key Lynk tidak dipakai jalur ini
+// (checkout link + UTM + webhook Merchant Key) dan tidak boleh
+// masuk aplikasi/repo.
+
+const SESSION_DAYS = 90;
+const BODY_MAX_BYTES = 64 * 1024;
+const SYNC_BODY_MAX_BYTES = 512 * 1024;
+const WEBHOOK_BODY_MAX_BYTES = 256 * 1024;
+const json = (obj, status = 200, headers = {}) =>
+  new Response(JSON.stringify(obj), { status,
+    headers: { "content-type": "application/json", ...headers } });
+const err = (status, code) => json({ error: code }, status);
+const NO_STORE = { "cache-control": "no-store" };
+class HttpError extends Error {
+  constructor(status, code) { super(code); this.status = status; this.code = code; }
+}
+const validNewPassword = (v) => typeof v === "string" &&
+  v.length >= PASSWORD_MIN_LENGTH && v.length <= PASSWORD_MAX_LENGTH;
+
+// Aplikasi Tauri Android memanggil API lintas origin dari WebView.
+// Tanpa CORS, fetch JSON + Authorization gagal sebelum handler dan
+// aplikasi salah melaporkannya sebagai tidak ada koneksi. Hanya
+// origin WebView aplikasi sendiri yang diizinkan; webhook Lynk dan
+// pemanggil server-ke-server tidak membutuhkan CORS.
+const APP_ORIGINS = new Set([

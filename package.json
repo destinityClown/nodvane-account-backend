@@ -1,1 +1,1 @@
-{"name":"nodvane-account-backend","private":true,"type":"module","scripts":{"test":"node --test test/core.test.mjs test/integration.test.mjs"}}
+{"name": "nodvane-account-backend", "private": true, "type": "module", "scripts": {"test": "node --test test/*.test.mjs", "build:paste": "node scripts/build-paste.mjs"}}

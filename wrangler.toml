@@ -1,5 +1,7 @@
-# Worker backend Akun & Premium Nodvane — BELUM TERDEPLOY.
-# Deploy hanya sesudah gerbang DEPLOY-CHECKLIST.md lolos bukti.
+# Worker backend Akun & Premium Nodvane — TERDEPLOY (Worker + D1
+# nodvane-account, health ok). Live /auth/config google/email/
+# checkout masih false; gerbang pembayaran nyata di
+# DEPLOY-CHECKLIST.md belum lolos, jangan klaim Premium bisa dibeli.
 name = "nodvane-account"
 main = "src/index.js"
 workers_dev = true

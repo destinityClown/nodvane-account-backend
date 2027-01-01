@@ -11,6 +11,7 @@ export const SYNC_BLOB_MAX_BYTES = 256 * 1024;
 // login beruntun bisa kena limit; lihat THREAT-MODEL.md gerbang deploy.
 export const PASSWORD_PBKDF2_ITERATIONS = 600000;
 export const PASSWORD_MIN_LENGTH = 10;
+export const PASSWORD_MAX_LENGTH = 256;
 // Passphrase sync dibuka di HP, bukan server. Server hanya menolak
 // metadata KDF lemah supaya blob tidak bisa diserang offline murah.
 export const SYNC_KDF = {
@@ -109,6 +110,34 @@ export function applyPlan(row, planId, at = nowSec()) {
   const base = row && row.plan === "monthly" && row.premium_until > at && !row.revoked_at
     ? row.premium_until : at;
   return { plan: "monthly", premium_until: base + plan.durationDays * 86400 };
+}
+
+// Hitung ulang entitlement dari order PAID yang tersisa (sesudah
+// refund). Replay kronologis paid_at: bulanan bertumpuk, permanen
+// menang, refund permanen jatuh kembali ke bulanan yang masih ada.
+// Null bila tidak ada order paid tersisa.
+export function recomputeEntitlement(paidOrders) {
+  const sorted = [...(paidOrders ?? [])].sort((a, b) =>
+    (a.paid_at ?? a.created_at ?? 0) - (b.paid_at ?? b.created_at ?? 0));
+  let row = null;
+  for (const o of sorted) {
+    const next = applyPlan(row, o.plan, o.paid_at ?? o.created_at ?? nowSec());
+    if (next) row = { ...next, revoked_at: null };
+  }
+  return row ? { plan: row.plan, premium_until: row.premium_until } : null;
+}
+
+// Status efektif + kategori alasan order untuk pemiliknya. Pending
+// lewat 7 hari dilaporkan expired (sama seperti gerbang webhook).
+export const ORDER_PENDING_TTL_SEC = 7 * 86400;
+export function orderStatusReason(order, at = nowSec()) {
+  if (!order) return { status: null, reason: "unknown" };
+  if (order.status === "pending" && at - order.created_at > ORDER_PENDING_TTL_SEC)
+    return { status: "expired", reason: "order_expired" };
+  const reasons = { pending: "awaiting_payment", paid: null,
+    expired: "payment_expired", refunded: "refunded" };
+  return { status: order.status,
+    reason: Object.hasOwn(reasons, order.status) ? reasons[order.status] : "unknown" };
 }
 
 // Tanda tangan webhook Lynk v1 (deprecated, FAQ Open API Lynk.id):

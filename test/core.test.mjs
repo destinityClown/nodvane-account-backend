@@ -114,3 +114,27 @@ test("signature v2 test vector resmi + toleransi timestamp", async () => {
   assert.ok(!(await verifyLynkSignatureV2("1795400000", raw + " ", sig, "lynk-test-merchant-key", 1795400001)));
   assert.ok(!(await verifyLynkSignatureV2("bukan-angka", raw, sig, "lynk-test-merchant-key", 1795400001)));
 });
+
+test("recompute entitlement dari order paid tersisa", async () => {
+  const { recomputeEntitlement, orderStatusReason } = await import("../src/core.js");
+  const at = 1_700_000_000;
+  assert.equal(recomputeEntitlement([]), null);
+  // Dua bulanan hari sama bertumpuk 60 hari; satu tersisa 30 hari.
+  const two = [
+    { plan: "monthly", paid_at: at, created_at: at },
+    { plan: "monthly", paid_at: at, created_at: at },
+  ];
+  assert.equal(recomputeEntitlement(two).premium_until, at + 60 * 86400);
+  assert.equal(recomputeEntitlement([two[1]]).premium_until, at + 30 * 86400);
+  // Permanen menang; tanpa permanen jatuh ke bulanan.
+  assert.deepEqual(recomputeEntitlement([...two,
+    { plan: "permanent", paid_at: at + 86400, created_at: at }]),
+    { plan: "permanent", premium_until: null });
+  assert.equal(recomputeEntitlement(two).plan, "monthly");
+  assert.deepEqual(orderStatusReason({ status: "pending", created_at: at }, at),
+    { status: "pending", reason: "awaiting_payment" });
+  assert.deepEqual(orderStatusReason({ status: "pending", created_at: at }, at + 8 * 86400),
+    { status: "expired", reason: "order_expired" });
+  assert.deepEqual(orderStatusReason({ status: "paid", created_at: at }, at),
+    { status: "paid", reason: null });
+});

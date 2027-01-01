@@ -13,10 +13,12 @@ function makeEnv() {
   const stmt = (sql, params = []) => ({
     bind: (...p) => stmt(sql, p),
     first: async () => db.prepare(sql).get(...params) ?? null,
+    all: async () => ({ results: db.prepare(sql).all(...params) }),
     run: async () => { db.prepare(sql).run(...params); return {}; },
     _sql: sql, _params: params,
   });
   return {
+    _db: db,
     DB: { prepare: (sql) => stmt(sql),
       batch: async (stmts) => { for (const s of stmts) db.prepare(s._sql).run(...s._params); } },
     ALLOW_DEV_TOKENS: "1",
@@ -32,6 +34,32 @@ const call = (env, method, path, body, headers = {}) => worker.fetch(new Request
   `https://backend.test${path}`, { method,
     headers: { "content-type": "application/json", ...headers },
     body: body ? JSON.stringify(body) : undefined }), env);
+
+async function makeUser(env, email) {
+  let r = await call(env, "POST", "/auth/register", { email, password: "password-uji-123" });
+  const { devToken } = await r.json();
+  await call(env, "POST", "/auth/verify-email", { token: devToken });
+  r = await call(env, "POST", "/auth/login", { email, password: "password-uji-123" });
+  const me = await r.json();
+  return { me, auth: { authorization: `Bearer ${me.token}` } };
+}
+const BLOCKS = { monthly: "block-bulanan", permanent: "block-permanen" };
+const PRICES = { monthly: 9000, permanent: 49000 };
+async function payOrder(env, orderId, plan, msg, extra = {}) {
+  const payload = { event: "payment.received", message_id: msg,
+    data: { grandTotal: PRICES[plan], message_data: { refId: `REF-${msg}` },
+      items: [{ uuid: BLOCKS[plan], utm_params: { utm_content: orderId } }] }, ...extra };
+  const sig = await lynkSignature(PRICES[plan], `REF-${msg}`, msg, "test-merchant-key");
+  return call(env, "POST", "/webhooks/lynk", payload, { "x-lynk-signature": sig });
+}
+async function checkoutPay(env, auth, plan, msg) {
+  const r = await call(env, "POST", "/premium/checkout", { plan }, auth);
+  assert.equal(r.status, 200, plan);
+  const { orderId } = await r.json();
+  const w = await payOrder(env, orderId, plan, msg);
+  assert.equal(w.status, 200, msg);
+  return orderId;
+}
 
 test("alur akun -> premium webhook idempoten -> sync hapus", async () => {
   const env = makeEnv();
@@ -59,7 +87,7 @@ test("alur akun -> premium webhook idempoten -> sync hapus", async () => {
 
   const payload = { event: "payment.received", message_id: "MSG-UJI-1",
     data: { grandTotal: 9000, message_data: { refId: "REF-UJI-1" },
-      items: [{ utm_params: { utm_content: orderId } }] } };
+      items: [{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }] } };
   const sig = await lynkSignature(9000, "REF-UJI-1", "MSG-UJI-1", "test-merchant-key");
   r = await call(env, "POST", "/webhooks/lynk", payload, { "x-lynk-signature": "salah" });
   assert.equal(r.status, 401);
@@ -216,7 +244,9 @@ test("CORS hanya origin WebView aplikasi + konfigurasi auth jujur", async () => 
   }), env);
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("access-control-allow-origin"), "https://tauri.localhost");
-  assert.deepEqual(await r.json(), { google: false, email: false, checkout: true });
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await r.json(), { google: false, googleClientId: null, email: false,
+    checkoutMonthly: true, checkoutPermanent: true, checkout: true });
 
   r = await worker.fetch(new Request("https://backend.test/auth/config", {
     headers: { origin: "https://jahat.example" },
@@ -235,23 +265,331 @@ test("register tanpa email terkonfigurasi tidak membuat akun terjebak", async ()
   assert.equal(r2.status, 401);
 });
 
-test("register ulang belum verifikasi mengganti password + token lama mati", async () => {
+test("pre-hijack: register ulang belum verifikasi TIDAK menimpa password", async () => {
   const env = makeEnv();
+  // Pemilik mendaftar, penyerang mendaftar ulang email sama dengan
+  // password penyerang sebelum pemilik memverifikasi.
   let r = await call(env, "POST", "/auth/register",
-    { email: "ulang@example.com", password: "password-lama-123" });
+    { email: "ulang@example.com", password: "password-pemilik-123" });
   const first = (await r.json()).devToken;
   r = await call(env, "POST", "/auth/register",
-    { email: "ulang@example.com", password: "password-baru-123" });
+    { email: "ulang@example.com", password: "password-penyerang-123" });
+  assert.equal(r.status, 202);
   const second = (await r.json()).devToken;
   assert.notEqual(first, second);
+  // Hanya kode baru yang hidup; pemilik verifikasi dari emailnya.
   r = await call(env, "POST", "/auth/verify-email", { token: first });
   assert.equal(r.status, 400);
   r = await call(env, "POST", "/auth/verify-email", { token: second });
   assert.equal(r.status, 200);
+  // Password penyerang ditolak, password pemilik tetap berlaku.
   r = await call(env, "POST", "/auth/login",
-    { email: "ulang@example.com", password: "password-lama-123" });
+    { email: "ulang@example.com", password: "password-penyerang-123" });
   assert.equal(r.status, 401);
   r = await call(env, "POST", "/auth/login",
-    { email: "ulang@example.com", password: "password-baru-123" });
+    { email: "ulang@example.com", password: "password-pemilik-123" });
   assert.equal(r.status, 200);
+});
+
+test("config per-plan + googleClientId publik + no-store health/config", async () => {
+  const env = makeEnv();
+  delete env.LYNK_CHECKOUT_URL_PERMANENT;
+  delete env.LYNK_BLOCK_PERMANENT;
+  let r = await call(env, "GET", "/health");
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  r = await call(env, "GET", "/auth/config");
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await r.json(), { google: false, googleClientId: null, email: false,
+    checkoutMonthly: true, checkoutPermanent: false, checkout: true });
+  env.GOOGLE_CLIENT_ID = "123-abc.apps.googleusercontent.com";
+  r = await call(env, "GET", "/auth/config");
+  const cfg = await r.json();
+  assert.equal(cfg.google, true);
+  assert.equal(cfg.googleClientId, "123-abc.apps.googleusercontent.com");
+  // Checkout monthly jalan walau permanent belum terkonfigurasi;
+  // checkout permanent 501 jujur.
+  const { auth } = await makeUser(env, "perplan@example.com");
+  r = await call(env, "POST", "/premium/checkout", { plan: "permanent" }, auth);
+  assert.equal(r.status, 501);
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  assert.equal(r.status, 200);
+  // Merchant key hilang: dua plan mati.
+  delete env.LYNK_MERCHANT_KEY;
+  r = await call(env, "GET", "/auth/config");
+  const cfg2 = await r.json();
+  assert.equal(cfg2.checkoutMonthly, false);
+  assert.equal(cfg2.checkout, false);
+});
+
+test("refund: hanya paid, idempoten, entitlement hitung ulang dari paid tersisa", async () => {
+  const env = makeEnv();
+  const { auth } = await makeUser(env, "refund@example.com");
+  const admin = { "x-admin-token": "test-admin" };
+  // Order pending tidak bisa di-refund.
+  let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  const pendingId = (await r.json()).orderId;
+  r = await call(env, "POST", "/admin/premium/revoke", { orderId: pendingId }, admin);
+  assert.equal(r.status, 409);
+  // Dua bulanan bertumpuk ~60 hari; refund satu -> sisa ~30 hari.
+  const o1 = await checkoutPay(env, auth, "monthly", "MSG-R1");
+  const o2 = await checkoutPay(env, auth, "monthly", "MSG-R2");
+  r = await call(env, "GET", "/premium/status", null, auth);
+  let st = await r.json();
+  const now = Math.floor(Date.now() / 1000);
+  assert.ok(st.premiumUntil > now + 59 * 86400, st.premiumUntil);
+  r = await call(env, "POST", "/admin/premium/revoke", { orderId: o1, reason: "refund" }, admin);
+  assert.equal(r.status, 200);
+  st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.premium, true);
+  assert.ok(st.premiumUntil > now + 29 * 86400 && st.premiumUntil < now + 31 * 86400,
+    st.premiumUntil);
+  // Idempoten: refund order sama lagi tidak mengubah apa pun.
+  r = await call(env, "POST", "/admin/premium/revoke", { orderId: o1 }, admin);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).alreadyRefunded, true);
+  st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.premium, true);
+  // Refund sisa terakhir -> premium mati.
+  r = await call(env, "POST", "/admin/premium/revoke", { orderId: o2 }, admin);
+  assert.equal(r.status, 200);
+  st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.premium, false);
+});
+
+test("refund permanen jatuh kembali ke bulanan paid; permanen dobel diblokir", async () => {
+  const env = makeEnv();
+  const { auth } = await makeUser(env, "permanen@example.com");
+  const admin = { "x-admin-token": "test-admin" };
+  await checkoutPay(env, auth, "monthly", "MSG-P1");
+  // Checkout permanen pending dobel: order sama dipakai ulang.
+  let r = await call(env, "POST", "/premium/checkout", { plan: "permanent" }, auth);
+  const perm1 = await r.json();
+  r = await call(env, "POST", "/premium/checkout", { plan: "permanent" }, auth);
+  const perm2 = await r.json();
+  assert.equal(perm2.orderId, perm1.orderId);
+  assert.equal(perm2.reused, true);
+  r = await payOrder(env, perm1.orderId, "permanent", "MSG-P2");
+  assert.equal(r.status, 200);
+  let st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.plan, "permanent");
+  // Permanen aktif: checkout permanen maupun bulanan 409.
+  r = await call(env, "POST", "/premium/checkout", { plan: "permanent" }, auth);
+  assert.equal(r.status, 409);
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  assert.equal(r.status, 409);
+  // Refund permanen -> bulanan yang masih paid hidup lagi.
+  r = await call(env, "POST", "/admin/premium/revoke", { orderId: perm1.orderId }, admin);
+  assert.equal(r.status, 200);
+  st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.premium, true);
+  assert.equal(st.plan, "monthly");
+});
+
+test("admin rate limit: 20 token salah mengunci IP", async () => {
+  const env = makeEnv();
+  for (let i = 0; i < 20; i++) {
+    const r = await call(env, "POST", "/admin/premium/revoke",
+      { orderId: "x" }, { "x-admin-token": "salah" });
+    assert.equal(r.status, 401, i);
+  }
+  let r = await call(env, "POST", "/admin/premium/revoke",
+    { orderId: "x" }, { "x-admin-token": "salah" });
+  assert.equal(r.status, 429);
+  r = await call(env, "POST", "/admin/premium/revoke",
+    { orderId: "x" }, { "x-admin-token": "test-admin" });
+  assert.equal(r.status, 429);
+});
+
+test("webhook fail-closed: blockId hilang/salah + rejected bisa diproses ulang sekali", async () => {
+  const env = makeEnv();
+  const { auth } = await makeUser(env, "failclosed@example.com");
+  let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  const { orderId } = await r.json();
+  const send = async (items, total = 9000) => {
+    const payload = { event: "payment.received", message_id: "MSG-FC1",
+      data: { grandTotal: total, message_data: { refId: "REF-FC1" }, items } };
+    const sig = await lynkSignature(total, "REF-FC1", "MSG-FC1", "test-merchant-key");
+    return call(env, "POST", "/webhooks/lynk", payload, { "x-lynk-signature": sig });
+  };
+  // blockId hilang walau block terkonfigurasi -> ditolak.
+  r = await send([{ utm_params: { utm_content: orderId } }]);
+  assert.equal(r.status, 422);
+  // blockId salah -> ditolak (message sama, bukan duplicate permanen).
+  r = await send([{ uuid: "block-lain", utm_params: { utm_content: orderId } }]);
+  assert.equal(r.status, 422);
+  // Jumlah di bawah harga -> ditolak.
+  r = await send([{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }], 1000);
+  assert.equal(r.status, 422);
+  let st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.premium, false);
+  // Delivery ulang yang benar dengan message_id sama -> aktif sekali.
+  r = await send([{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }]);
+  assert.equal(r.status, 200);
+  st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.premium, true);
+  const until = st.premiumUntil;
+  r = await send([{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }]);
+  assert.equal((await r.json()).duplicate, true);
+  st = await (await call(env, "GET", "/premium/status", null, auth)).json();
+  assert.equal(st.premiumUntil, until);
+});
+
+test("webhook: order expired dan user terhapus ditolak aktivasi", async () => {
+  const env = makeEnv();
+  const a = await makeUser(env, "expired@example.com");
+  let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, a.auth);
+  const { orderId } = await r.json();
+  // payment.expired menutup order, payment.received sesudahnya ditolak.
+  const expPayload = { event: "payment.expired", message_id: "MSG-EXP1",
+    data: { grandTotal: 9000, message_data: { refId: "REF-EXP1" },
+      items: [{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }] } };
+  const expSig = await lynkSignature(9000, "REF-EXP1", "MSG-EXP1", "test-merchant-key");
+  r = await call(env, "POST", "/webhooks/lynk", expPayload, { "x-lynk-signature": expSig });
+  assert.equal(r.status, 200);
+  r = await payOrder(env, orderId, "monthly", "MSG-EXP2");
+  assert.equal(r.status, 422);
+  let st = await (await call(env, "GET", "/premium/status", null, a.auth)).json();
+  assert.equal(st.premium, false);
+  // Pending lewat 7 hari ditolak + ditandai expired.
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, a.auth);
+  const old = (await r.json()).orderId;
+  env._db.prepare("UPDATE orders SET created_at=created_at-? WHERE id=?")
+    .run(8 * 86400, old);
+  r = await payOrder(env, old, "monthly", "MSG-EXP3");
+  assert.equal(r.status, 422);
+  // User terhapus: webhook tidak mengaktifkan.
+  const b = await makeUser(env, "hapus@example.com");
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, b.auth);
+  const delOrder = (await r.json()).orderId;
+  r = await call(env, "DELETE", "/account", null, b.auth);
+  assert.equal(r.status, 200);
+  r = await payOrder(env, delOrder, "monthly", "MSG-DEL1");
+  assert.equal(r.status, 422);
+  const row = env._db.prepare("SELECT status FROM orders WHERE id=?").get(delOrder);
+  assert.equal(row.status, "pending");
+  const ent = env._db.prepare("SELECT COUNT(*) c FROM entitlements").get();
+  assert.equal(ent.c, 0);
+});
+
+test("GET /premium/orders/:id hanya milik sendiri + kategori alasan", async () => {
+  const env = makeEnv();
+  const a = await makeUser(env, "order-a@example.com");
+  const b = await makeUser(env, "order-b@example.com");
+  let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, a.auth);
+  const { orderId } = await r.json();
+  r = await call(env, "GET", `/premium/orders/${orderId}`, null, a.auth);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  let body = await r.json();
+  assert.deepEqual(
+    { status: body.status, reason: body.reason, plan: body.plan, priceIdr: body.priceIdr },
+    { status: "pending", reason: "awaiting_payment", plan: "monthly", priceIdr: 9000 });
+  // Orang lain dan tanpa auth tidak bisa melihat.
+  r = await call(env, "GET", `/premium/orders/${orderId}`, null, b.auth);
+  assert.equal(r.status, 404);
+  r = await call(env, "GET", `/premium/orders/${orderId}`);
+  assert.equal(r.status, 401);
+  r = await payOrder(env, orderId, "monthly", "MSG-ORD1");
+  assert.equal(r.status, 200);
+  body = await (await call(env, "GET", `/premium/orders/${orderId}`, null, a.auth)).json();
+  assert.equal(body.status, "paid");
+  assert.equal(body.reason, null);
+  assert.ok(body.paidAt);
+  r = await call(env, "POST", "/admin/premium/revoke", { orderId },
+    { "x-admin-token": "test-admin" });
+  assert.equal(r.status, 200);
+  body = await (await call(env, "GET", `/premium/orders/${orderId}`, null, a.auth)).json();
+  assert.equal(body.status, "refunded");
+  assert.equal(body.reason, "refunded");
+});
+
+test("batas body dan password maksimum", async () => {
+  const env = makeEnv();
+  let r = await call(env, "POST", "/auth/register",
+    { email: "panjang@example.com", password: "x".repeat(257) });
+  assert.equal(r.status, 400);
+  r = await call(env, "POST", "/auth/login",
+    { email: "panjang@example.com", password: "x".repeat(257) });
+  assert.equal(r.status, 400);
+  r = await call(env, "POST", "/auth/register",
+    { email: "besar@example.com", password: "password-uji-123", pad: "y".repeat(70000) });
+  assert.equal(r.status, 413);
+  r = await worker.fetch(new Request("https://backend.test/webhooks/lynk",
+    { method: "POST", body: "z".repeat(300000) }), env);
+  assert.equal(r.status, 413);
+});
+
+test("Resend menggantung: timeout, register jujur failed", async () => {
+  const env = makeEnv();
+  delete env.ALLOW_DEV_TOKENS;
+  env.RESEND_API_KEY = "test-resend";
+  env.MAIL_FROM = "Nodvane <no-reply@example.com>";
+  env.FETCH_TIMEOUT_MS = "100";
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+  });
+  try {
+    const t0 = Date.now();
+    const r = await call(env, "POST", "/auth/register",
+      { email: "timeout@example.com", password: "password-uji-123" });
+    assert.equal(r.status, 202);
+    assert.equal((await r.json()).emailDelivery, "failed");
+    assert.ok(Date.now() - t0 < 3000);
+  } finally { globalThis.fetch = origFetch; }
+});
+
+test("Google JWKS: kid tak dikenal refresh sekali, timeout 502", async () => {
+  const env = makeEnv();
+  env.GOOGLE_CLIENT_ID = "client-uji";
+  env.FETCH_TIMEOUT_MS = "100";
+  const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  const makeKey = async (kid) => {
+    const pair = await crypto.subtle.generateKey(
+      { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+    const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    return { kid, pair, jwk: { ...jwk, kid, alg: "RS256", use: "sig" } };
+  };
+  const sign = async (key, email) => {
+    const head = b64({ alg: "RS256", kid: key.kid, typ: "JWT" });
+    const payload = b64({ aud: "client-uji", iss: "https://accounts.google.com",
+      exp: Math.floor(Date.now() / 1000) + 3600, email, email_verified: true,
+      sub: `sub-${email}` });
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key.pair.privateKey,
+      new TextEncoder().encode(`${head}.${payload}`));
+    return `${head}.${payload}.${Buffer.from(sig).toString("base64url")}`;
+  };
+  const keyA = await makeKey("kid-a");
+  const keyB = await makeKey("kid-b");
+  let served = [keyA.jwk];
+  let fetches = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    fetches++;
+    return new Response(JSON.stringify({ keys: served }),
+      { headers: { "content-type": "application/json" } });
+  };
+  try {
+    let r = await call(env, "POST", "/auth/google",
+      { idToken: await sign(keyA, "ga@example.com") });
+    assert.equal(r.status, 200);
+    const fetchesAfterA = fetches;
+    // Rotasi: cache segar hanya punya kid-a, token kid-b harus
+    // memicu satu refresh lalu lolos.
+    served = [keyB.jwk];
+    r = await call(env, "POST", "/auth/google",
+      { idToken: await sign(keyB, "gb@example.com") });
+    assert.equal(r.status, 200);
+    assert.equal(fetches, fetchesAfterA + 1);
+    // JWKS menggantung saat refresh kid asing -> 502, bukan hang.
+    globalThis.fetch = (url, init) => new Promise((_, reject) => {
+      init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+    const foreign = await sign({ ...keyB, kid: "kid-asing" }, "gc@example.com");
+    const t0 = Date.now();
+    r = await call(env, "POST", "/auth/google", { idToken: foreign });
+    assert.equal(r.status, 502);
+    assert.ok(Date.now() - t0 < 3000);
+  } finally { globalThis.fetch = origFetch; }
 });

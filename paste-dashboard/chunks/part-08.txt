@@ -1,0 +1,89 @@
+      "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
+      "result=excluded.result,received_at=excluded.received_at"
+    ).bind(String(p.messageId), order.id, p.event, "applied", nowSec()),
+  ]);
+  await audit(env, order.user_id, "premium_activated", order.plan);
+  return reply("applied", json({ ok: true }));
+}
+
+async function syncPut(req, env, user) {
+  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
+  const metaErr = validateSyncMetadata(b?.metadata);
+  if (metaErr) return err(400, metaErr);
+  if (typeof b?.ciphertext !== "string") return err(400, "ciphertext wajib");
+  let bytes;
+  try { bytes = base64UrlDecode(b.ciphertext); } catch { return err(400, "ciphertext tidak valid"); }
+  if (bytes.length === 0 || bytes.length > SYNC_BLOB_MAX_BYTES) return err(413, "blob terlalu besar");
+  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
+  const cur = await env.DB.prepare("SELECT blob_version FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  const version = (cur?.blob_version ?? 0) + 1;
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext,metadata=excluded.metadata," +
+      "blob_version=excluded.blob_version,updated_at=excluded.updated_at"
+    ).bind(user.id, b.ciphertext, JSON.stringify(b.metadata), version, nowSec()),
+    env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id),
+  ]);
+  await audit(env, user.id, "sync_put", `v${version} ${bytes.length}B`);
+  return json({ ok: true, blobVersion: version, updatedAt: nowSec() });
+}
+
+async function handle(req, env) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    try {
+      if (req.method === "OPTIONS") return corsPreflight(req);
+      if (path === "/health")
+        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
+      if (req.method === "GET" && path === "/auth/config")
+        return json(authConfig(env), 200, NO_STORE);
+      if (req.method === "POST" && path === "/auth/register") return await register(req, env);
+      if (req.method === "POST" && path === "/auth/login") return await login(req, env);
+      if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
+      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
+        return req.method === "GET" ? json({ ok: true, test: true }) : await lynkWebhook(req, env);
+      if (req.method === "POST" && path === "/auth/verify-email") {
+        const b = await bodyJson(req);
+        const userId = await consumeEmailToken(env, b?.token, "verify");
+        if (!userId) return err(400, "token tidak valid");
+        await env.DB.prepare("UPDATE users SET email_verified_at=? WHERE id=?")
+          .bind(nowSec(), userId).run();
+        return json({ ok: true });
+      }
+      if (req.method === "POST" && path === "/auth/request-reset") {
+        const b = await bodyJson(req);
+        const email = normalizeEmail(b?.email);
+        const user = email && await env.DB.prepare(
+          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+        if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
+          return err(501, "email belum dikonfigurasi");
+        let sent = null;
+        if (user && await rateLimit(env, `reset:${email}`, 5)) sent = await issueEmailToken(env, user, "reset");
+        return json({ ok: true, emailDelivery: "queued",
+          ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
+      }
+      if (req.method === "POST" && path === "/auth/reset") {
+        const b = await bodyJson(req);
+        if (!validNewPassword(b?.password))
+          return err(400, "password tidak valid");
+        const userId = await consumeEmailToken(env, b?.token, "reset");
+        if (!userId) return err(400, "token tidak valid");
+        // Reset password login TIDAK memulihkan passphrase sync.
+        await env.DB.batch([
+          env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
+            .bind(await hashPassword(b.password), userId),
+          env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+            .bind(nowSec(), userId),
+        ]);
+        await audit(env, userId, "password_reset");
+        return json({ ok: true });
+      }
+      // Refund/chargeback: Lynk resmi hanya mendokumentasikan
+      // payment.received/expired, jadi pencabutan manual owner.
+      if (req.method === "POST" && path === "/admin/premium/revoke") {
+        // Rate limit: 20 token salah/jam per IP mengunci endpoint
+        // untuk IP itu sisa jam; panggilan admin sah maks 60/jam.
+        const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
+        if ((await rateCount(env, `admin-fail:${ip}`)) >= 20)

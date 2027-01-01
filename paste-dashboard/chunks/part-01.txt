@@ -1,12 +1,3 @@
-  }
-  if (row.plan === "permanent") {
-    return { premium: true, plan: "permanent", premiumUntil: null,
-      graceUntil: at + OFFLINE_GRACE_DAYS * 86400, checkedAt: at };
-  }
-  const until = row.premium_until ?? 0;
-  const active = until > at;
-  return { premium: active, plan: active ? "monthly" : null,
-    premiumUntil: until || null,
     graceUntil: active ? Math.min(until, at + OFFLINE_GRACE_DAYS * 86400) : null,
     checkedAt: at };
 }
@@ -18,76 +9,95 @@ function applyPlan(row, planId, at = nowSec()) {
   const plan = PLANS[planId];
   if (!plan) return null;
   if (planId === "permanent") return { plan: "permanent", premium_until: null };
+  // Link bulanan lama yang dibayar sesudah Permanen aktif tidak
+  // boleh menurunkan entitlement menjadi bulanan.
+  if (row && row.plan === "permanent" && !row.revoked_at)
+    return { plan: "permanent", premium_until: null };
   const base = row && row.plan === "monthly" && row.premium_until > at && !row.revoked_at
     ? row.premium_until : at;
   return { plan: "monthly", premium_until: base + plan.durationDays * 86400 };
 }
 
-// Tanda tangan webhook Lynk resmi (FAQ Open API Lynk.id):
+// Hitung ulang entitlement dari order PAID yang tersisa (sesudah
+// refund). Replay kronologis paid_at: bulanan bertumpuk, permanen
+// menang, refund permanen jatuh kembali ke bulanan yang masih ada.
+// Null bila tidak ada order paid tersisa.
+function recomputeEntitlement(paidOrders) {
+  const sorted = [...(paidOrders ?? [])].sort((a, b) =>
+    (a.paid_at ?? a.created_at ?? 0) - (b.paid_at ?? b.created_at ?? 0));
+  let row = null;
+  for (const o of sorted) {
+    const next = applyPlan(row, o.plan, o.paid_at ?? o.created_at ?? nowSec());
+    if (next) row = { ...next, revoked_at: null };
+  }
+  return row ? { plan: row.plan, premium_until: row.premium_until } : null;
+}
+
+// Status efektif + kategori alasan order untuk pemiliknya. Pending
+// lewat 7 hari dilaporkan expired (sama seperti gerbang webhook).
+const ORDER_PENDING_TTL_SEC = 7 * 86400;
+function orderStatusReason(order, at = nowSec()) {
+  if (!order) return { status: null, reason: "unknown" };
+  if (order.status === "pending" && at - order.created_at > ORDER_PENDING_TTL_SEC)
+    return { status: "expired", reason: "order_expired" };
+  const reasons = { pending: "awaiting_payment", paid: null,
+    expired: "payment_expired", refunded: "refunded" };
+  return { status: order.status,
+    reason: Object.hasOwn(reasons, order.status) ? reasons[order.status] : "unknown" };
+}
+
+// Tanda tangan webhook Lynk v1 (deprecated, FAQ Open API Lynk.id):
 // sha256_hex(str(grandTotal) + str(refId) + str(message_id) + MerchantKey)
+// grandTotal = data.message_data.totals.grandTotal.
 async function lynkSignature(grandTotal, refId, messageId, merchantKey) {
-  return sha256Hex(`${grandTotal}${refId}${messageId}${merchantKey}`);
+  const total = Number.isInteger(Number(grandTotal)) ? String(Number(grandTotal)) : String(grandTotal);
+  return sha256Hex(`${total}${refId}${messageId}${merchantKey}`);
+}
+
+// Tanda tangan webhook Lynk v2 (resmi, api.lynk.id/docs):
+// lowercase hex HMAC-SHA256(key=MerchantKey,
+//   message=X-Lynk-Timestamp + "\n" + raw_body_persis).
+// Timestamp unix detik, toleransi 5 menit anti-replay.
+const LYNK_TIMESTAMP_TOLERANCE_SEC = 300;
+async function lynkSignatureV2(timestamp, rawBody, merchantKey) {
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(String(merchantKey)),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign(
+    "HMAC", key, enc.encode(`${timestamp}\n${rawBody}`));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function verifyLynkSignatureV2(
+  timestamp, rawBody, given, merchantKey, at = nowSec()) {
+  if (!/^\d+$/.test(String(timestamp ?? ""))) return false;
+  if (Math.abs(at - Number(timestamp)) > LYNK_TIMESTAMP_TOLERANCE_SEC) return false;
+  const expected = await lynkSignatureV2(timestamp, rawBody, merchantKey);
+  return timingSafeEqual(expected, String(given ?? "").trim().toLowerCase());
 }
 
 // Ekstraksi payload webhook. Bentuk persis wajib dicocokkan dengan
-// webhook uji nyata sebelum deploy (gerbang di DEPLOY-CHECKLIST.md);
-// parser ini menerima varian field yang didokumentasikan FAQ.
-function parseLynkWebhook(body) {
-  const data = body?.data ?? body ?? {};
-  const md = data.message_data ?? data.messageData ?? {};
-  const items = data.items ?? md.items ?? body?.items ?? [];
-  const first = Array.isArray(items) ? items[0] ?? {} : {};
-  let utm = first.utm_params ?? first.utmParams ?? data.utm_params ?? {};
-  if (typeof utm === "string") {
-    try { utm = JSON.parse(utm); }
-    catch { utm = Object.fromEntries(new URLSearchParams(utm)); }
+// webhook uji nyata; parser menerima varian field FAQ resmi plus
+// JSON-string bersarang (data/message_data/items/utm_params sebagai
+// string). Pelonggaran ekstraksi aman: aktivasi tetap wajib
+// signature Merchant Key atas grandTotal+refId+message_id hasil
+// ekstraksi, jadi field salah tebak hanya berujung 401.
+function asObject(v) {
+  if (v && typeof v === "object") return v;
+  if (typeof v === "string" && v.trim()) {
+    try { const p = JSON.parse(v); if (p && typeof p === "object") return p; } catch {}
+    try { return Object.fromEntries(new URLSearchParams(v)); } catch {}
   }
-  return {
-    event: body?.event ?? data.event ?? null,
-    messageId: body?.message_id ?? data.message_id ?? md.message_id ?? null,
-    refId: md.refId ?? data.refId ?? data.order_id ?? body?.refId ?? null,
-    grandTotal: data.grandTotal ?? md.grandTotal ?? body?.grandTotal ?? null,
-    blockId: first.block_id ?? first.blockId ?? first.uuid ?? null,
-    orderToken: utm?.utm_content ?? utm?.content ?? null,
-  };
+  return {};
 }
-
-function validateSyncMetadata(meta) {
-  if (!meta || typeof meta !== "object") return "metadata wajib";
-  if (meta.version !== 1) return "versi tidak dikenal";
-  if (meta.cipher !== "aes-256-gcm" && meta.cipher !== "xchacha20poly1305") return "cipher tidak dikenal";
-  if (typeof meta.salt !== "string" || meta.salt.length < 22 || meta.salt.length > 64) return "salt tidak valid";
-  if (typeof meta.nonce !== "string" || meta.nonce.length < 16 || meta.nonce.length > 64) return "nonce tidak valid";
-  const kdf = meta.kdf ?? {};
-  if (kdf.name === "argon2id") {
-    const m = SYNC_KDF.argon2id;
-    if (!(kdf.memoryKiB >= m.minMemoryKiB && kdf.iterations >= m.minIterations &&
-          kdf.parallelism >= m.minParallelism)) return "argon2id terlalu lemah";
-  } else if (kdf.name === "pbkdf2-sha256") {
-    if (!(kdf.iterations >= SYNC_KDF.pbkdf2Sha256.minIterations)) return "pbkdf2 terlalu lemah";
-  } else return "kdf tidak dikenal";
-  return null;
+function normalizeEvent(v) {
+  if (typeof v !== "string") return null;
+  const e = v.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (e === "payment_received") return "payment.received";
+  if (e === "payment_expired") return "payment.expired";
+  return e || null;
 }
-
-// ===== src/index.js =====
-// Worker backend Akun & Premium Nodvane.
-// BELUM TERDEPLOY. Tanpa secret lengkap endpoint terkait menjawab
-// 501, bukan berpura-pura jalan. API key Lynk tidak dipakai jalur
-// ini (checkout link + UTM + webhook Merchant Key) dan tidak boleh
-// masuk aplikasi/repo.
-const SESSION_DAYS = 90;
-const json = (obj, status = 200) =>
-  new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
-const err = (status, code) => json({ error: code }, status);
-
-async function bodyJson(req) {
-  try { return await req.json(); } catch { return null; }
-}
-async function rateLimit(env, bucket, limit, windowSec = 3600) {
-  const w = Math.floor(nowSec() / windowSec) * windowSec;
-  const row = await env.DB.prepare(
-    "INSERT INTO rate_limits(bucket,window_start,count) VALUES(?,?,1) " +
-    "ON CONFLICT(bucket,window_start) DO UPDATE SET count=count+1 RETURNING count"
-  ).bind(bucket, w).first();
-  return row.count <= limit;
-}
+function parseLynkWebhook(body) {
+  const root = asObject(body);
+  const data = asObject(root.data ?? root);
+  const md = asObject(data.message_data ?? data.messageData ?? root.message_data);
+  const totals = asObject(md.totals ?? data.totals ?? root.totals);
