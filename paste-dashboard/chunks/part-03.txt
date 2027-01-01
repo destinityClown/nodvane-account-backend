@@ -1,3 +1,9 @@
+// Aplikasi Tauri Android memanggil API lintas origin dari WebView.
+// Tanpa CORS, fetch JSON + Authorization gagal sebelum handler dan
+// aplikasi salah melaporkannya sebagai tidak ada koneksi. Hanya
+// origin WebView aplikasi sendiri yang diizinkan; webhook Lynk dan
+// pemanggil server-ke-server tidak membutuhkan CORS.
+const APP_ORIGINS = new Set([
   "https://tauri.localhost",
   "http://tauri.localhost",
   "tauri://localhost",
@@ -94,13 +100,3 @@ async function rateCount(env, bucket, windowSec = 3600) {
 }
 async function audit(env, userId, action, detail = "") {
   await env.DB.prepare("INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(?,?,?,?)")
-    .bind(userId, action, String(detail).slice(0, 200), nowSec()).run();
-}
-async function createSession(env, userId) {
-  const token = randomToken(32);
-  await env.DB.prepare(
-    "INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)"
-  ).bind(await sha256Hex(token), userId, nowSec(), nowSec() + SESSION_DAYS * 86400).run();
-  return token;
-}
-async function requireUser(req, env) {

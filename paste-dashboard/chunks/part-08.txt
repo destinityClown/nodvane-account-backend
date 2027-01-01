@@ -1,3 +1,10 @@
+    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+      .bind(order.id).run();
+    await record("applied");
+    return reply("expired_applied", json({ ok: true }));
+  }
+  // Fail-closed: hanya order pending segar milik user aktif yang
+  // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
   // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
   if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
   if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
@@ -66,8 +73,3 @@
     return reply("rejected_race", err(422, "order tidak lagi pending"));
   }
   await audit(env, order.user_id,
-    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
-    // Aktivasi lewat gerbang tes Rp1 ditandai di audit supaya
-    // tidak tertukar pembayaran harga normal.
-    amount < order.price_idr ? `${order.plan} lynk-test-min` : order.plan);
-  return reply("applied", json({ ok: true,

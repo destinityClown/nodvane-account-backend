@@ -7,9 +7,12 @@ export const PLANS = {
 };
 export const OFFLINE_GRACE_DAYS = 7;
 export const SYNC_BLOB_MAX_BYTES = 256 * 1024;
-// OWASP PBKDF2-HMAC-SHA256. Di Workers Free (CPU 10ms/invocation)
-// login beruntun bisa kena limit; lihat THREAT-MODEL.md gerbang deploy.
-export const PASSWORD_PBKDF2_ITERATIONS = 600000;
+// PBKDF2-HMAC-SHA256 100.000: cap runtime Cloudflare Workers
+// WebCrypto (di atas 100k deriveBits melempar NotSupportedError,
+// terbukti register live 500 pada 600k, 1 Jan 2027). Di bawah
+// rekomendasi OWASP 600k; kompensasi rate-limit login/register
+// yang ada. Keputusan Limes 1 Jan 2027: coba 100.000.
+export const PASSWORD_PBKDF2_ITERATIONS = 100000;
 export const PASSWORD_MIN_LENGTH = 10;
 export const PASSWORD_MAX_LENGTH = 256;
 // Passphrase sync dibuka di HP, bukan server. Server hanya menolak
@@ -69,12 +72,16 @@ export async function verifyPassword(password, stored) {
   const parts = String(stored ?? "").split("$");
   if (parts.length !== 4 || parts[0] !== "pbkdf2-sha256") return false;
   const iterations = Number(parts[1]);
-  if (!Number.isInteger(iterations) || iterations < 100000 || iterations > 2000000) return false;
-  const salt = base64UrlDecode(parts[2]);
-  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, 256);
-  return timingSafeEqual(base64UrlEncode(new Uint8Array(bits)), parts[3]);
+  // Hash lama >100k tidak bisa diverifikasi runtime Workers;
+  // tolak rapi (false), jangan melempar 500 ke login.
+  if (!Number.isInteger(iterations) || iterations < 100000 || iterations > 100000) return false;
+  try {
+    const salt = base64UrlDecode(parts[2]);
+    const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits(
+      { name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, 256);
+    return timingSafeEqual(base64UrlEncode(new Uint8Array(bits)), parts[3]);
+  } catch { return false; }
 }
 
 // Status Premium dari baris entitlement. graceUntil hanya untuk

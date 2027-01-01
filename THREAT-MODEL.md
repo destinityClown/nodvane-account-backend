@@ -21,7 +21,7 @@ tenggang offline 7 hari, email disamarkan.
   (wajib ditegakkan sisi aplikasi, belum terbukti), unduh blob
   dibatasi laju + audit. Sisa risiko: passphrase lemah tetap bisa
   ditebak offline. Tidak bisa dihilangkan, hanya dinyatakan.
-- Server/DB bocor: isi DB = hash password PBKDF2 600k, hash token
+- Server/DB bocor: isi DB = hash password PBKDF2 100k (cap runtime Workers, di bawah OWASP 600k), hash token
   sesi/email, ciphertext sesi, status Premium, order. Tidak ada
   sesi polos, passphrase, password polos, API key Lynk.
 - Webhook palsu: tanda tangan resmi Lynk (v2 HMAC timestamp+body,
@@ -56,10 +56,12 @@ tenggang offline 7 hari, email disamarkan.
   terakhir maks 7 hari dari cek online terakhir (graceUntil),
   bulanan tidak melewati premiumUntil. Cache bukan Premium
   selamanya; sesudah tenggang wajib cek online.
-- CPU Workers Free 10ms: PBKDF2 600k di server berisiko kena
-  limit saat login beruntun. Gerbang: uji beban login di akun
-  nyata; bila gagal, Workers Paid ($5/bln) atau turunkan iterasi
-  dengan keputusan tertulis. Jangan diam-diam melemahkan.
+- PBKDF2 server: cap runtime Cloudflare Workers WebCrypto
+  100.000 iterasi (600k melempar NotSupportedError, register live
+  500 terbukti 1 Jan 2027; Workers Paid tidak menaikkan cap ini).
+  Keputusan Limes 1 Jan 2027: turun ke 100.000, di bawah OWASP
+  600k, kompensasi rate-limit login/register. KDF passphrase sync
+  di HP tetap 600k (bukan server).
 - Kuota free: 100k request/hari akun, D1 5jt baca/100k tulis
   per hari. Cukup awal 1000 pengguna (dugaan, bukan bukti);
   pantau, upgrade sebelum jebol.

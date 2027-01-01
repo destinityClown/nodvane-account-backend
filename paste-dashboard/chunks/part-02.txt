@@ -1,3 +1,11 @@
+  if (e === "payment_expired") return "payment.expired";
+  return e || null;
+}
+function parseLynkWebhook(body) {
+  const root = asObject(body);
+  const data = asObject(root.data ?? root);
+  const md = asObject(data.message_data ?? data.messageData ?? root.message_data);
+  const totals = asObject(md.totals ?? data.totals ?? root.totals);
   let items = md.items ?? data.items ?? root.items ?? [];
   if (typeof items === "string") items = asObject(items);
   if (items && !Array.isArray(items)) items = [items];
@@ -92,9 +100,3 @@ class HttpError extends Error {
 const validNewPassword = (v) => typeof v === "string" &&
   v.length >= PASSWORD_MIN_LENGTH && v.length <= PASSWORD_MAX_LENGTH;
 
-// Aplikasi Tauri Android memanggil API lintas origin dari WebView.
-// Tanpa CORS, fetch JSON + Authorization gagal sebelum handler dan
-// aplikasi salah melaporkannya sebagai tidak ada koneksi. Hanya
-// origin WebView aplikasi sendiri yang diizinkan; webhook Lynk dan
-// pemanggil server-ke-server tidak membutuhkan CORS.
-const APP_ORIGINS = new Set([

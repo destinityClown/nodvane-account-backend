@@ -1,3 +1,10 @@
+    return { premium: true, plan: "permanent", premiumUntil: null,
+      graceUntil: at + OFFLINE_GRACE_DAYS * 86400, checkedAt: at };
+  }
+  const until = row.premium_until ?? 0;
+  const active = until > at;
+  return { premium: active, plan: active ? "monthly" : null,
+    premiumUntil: until || null,
     graceUntil: active ? Math.min(until, at + OFFLINE_GRACE_DAYS * 86400) : null,
     checkedAt: at };
 }
@@ -93,11 +100,3 @@ function normalizeEvent(v) {
   if (typeof v !== "string") return null;
   const e = v.trim().toLowerCase().replace(/[\s-]+/g, "_");
   if (e === "payment_received") return "payment.received";
-  if (e === "payment_expired") return "payment.expired";
-  return e || null;
-}
-function parseLynkWebhook(body) {
-  const root = asObject(body);
-  const data = asObject(root.data ?? root);
-  const md = asObject(data.message_data ?? data.messageData ?? root.message_data);
-  const totals = asObject(md.totals ?? data.totals ?? root.totals);

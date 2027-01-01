@@ -1,3 +1,9 @@
+        return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
+          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
+          200, NO_STORE);
+      }
+      if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
+      if (req.method === "GET" && path === "/sync/session") {
         if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
         const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?").bind(user.id).first();
         if (!blob) {

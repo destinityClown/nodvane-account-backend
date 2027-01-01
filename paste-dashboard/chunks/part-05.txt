@@ -1,3 +1,10 @@
+  const user = { id: randomId(), email };
+  await env.DB.prepare(
+    "INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)"
+  ).bind(user.id, email, await hashPassword(b.password), nowSec()).run();
+  const sent = await issueEmailToken(env, user, "verify");
+  await audit(env, user.id, "register");
+  return json({ ok: true, emailDelivery: emailDelivery(env, sent),
     ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
 }
 
@@ -91,11 +98,3 @@ async function googleLogin(req, env) {
     user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL")
       .bind(email).first();
     if (user && !user.email_verified_at) return err(409, "email terdaftar belum terverifikasi");
-    if (!user) {
-      user = { id: randomId(), email, email_verified_at: nowSec() };
-      await env.DB.prepare(
-        "INSERT INTO users(id,email,email_verified_at,created_at) VALUES(?,?,?,?)"
-      ).bind(user.id, email, nowSec(), nowSec()).run();
-    }
-    await env.DB.prepare(
-      "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"

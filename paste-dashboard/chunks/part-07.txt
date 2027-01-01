@@ -1,3 +1,10 @@
+// token, dan signature tidak pernah dicatat. Masuk console log
+// (Workers Logs) + audit_log D1 (action lynk_webhook_diag,
+// dibatasi 120/jam supaya endpoint publik tidak mengisi DB).
+// Kegagalan pencatatan tidak boleh menggagalkan webhook.
+async function logWebhookDiag(env, diag) {
+  try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
+  try {
     if (await rateLimit(env, "lynk-diag", 120))
       await env.DB.prepare(
         "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
@@ -81,10 +88,3 @@ async function lynkWebhook(req, env) {
   ).bind(String(p.messageId), order?.id ?? null, p.event, result, nowSec()).run();
   if (!order) { await record("rejected"); return reply("rejected_order", err(422, "order tidak dikenal")); }
   if (p.event === "payment.expired") {
-    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-      .bind(order.id).run();
-    await record("applied");
-    return reply("expired_applied", json({ ok: true }));
-  }
-  // Fail-closed: hanya order pending segar milik user aktif yang
-  // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak

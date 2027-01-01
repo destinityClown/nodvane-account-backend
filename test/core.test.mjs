@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
-  PLANS, maskEmail, hashPassword, verifyPassword, premiumStatus,
+  PLANS, PASSWORD_PBKDF2_ITERATIONS, maskEmail, hashPassword, verifyPassword, premiumStatus,
   applyPlan, lynkSignature, lynkSignatureV2, verifyLynkSignatureV2, parseLynkWebhook, payloadShape, validateSyncMetadata,
 } from "../src/core.js";
 
@@ -20,6 +20,16 @@ test("password pbkdf2 bolak-balik", async () => {
   const h = await hashPassword("password-benar", 100000);
   assert.ok(await verifyPassword("password-benar", h));
   assert.ok(!(await verifyPassword("password-salah", h)));
+});
+test("pbkdf2 konstanta di bawah cap Workers 100k", async () => {
+  assert.ok(PASSWORD_PBKDF2_ITERATIONS <= 100000);
+  const h = await hashPassword("password-benar");
+  assert.ok(h.startsWith(`pbkdf2-sha256$${PASSWORD_PBKDF2_ITERATIONS}$`));
+  assert.ok(await verifyPassword("password-benar", h));
+  assert.ok(!(await verifyPassword("password-salah", h)));
+  // Hash lama 600k: ditolak rapi, bukan throw/500.
+  const lama = h.replace("$100000$", "$600000$");
+  assert.equal(await verifyPassword("password-benar", lama), false);
 });
 test("bulanan menumpuk dari akhir masa aktif", () => {
   const at = 1_700_000_000;

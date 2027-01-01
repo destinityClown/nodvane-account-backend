@@ -1,3 +1,8 @@
+    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
+    // Aktivasi lewat gerbang tes Rp1 ditandai di audit supaya
+    // tidak tertukar pembayaran harga normal.
+    amount < order.price_idr ? `${order.plan} lynk-test-min` : order.plan);
+  return reply("applied", json({ ok: true,
     ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
 }
 
@@ -80,9 +85,3 @@ async function handle(req, env) {
       if (req.method === "POST" && path === "/admin/premium/revoke") {
         // Rate limit: 20 token salah/jam per IP mengunci endpoint
         // untuk IP itu sisa jam; panggilan admin sah maks 60/jam.
-        const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
-        if ((await rateCount(env, `admin-fail:${ip}`)) >= 20)
-          return err(429, "terlalu sering");
-        if (!env.ADMIN_TOKEN || !timingSafeEqual(
-          req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN)) {
-          await rateLimit(env, `admin-fail:${ip}`, Number.MAX_SAFE_INTEGER);

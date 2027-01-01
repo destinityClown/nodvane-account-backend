@@ -1,3 +1,11 @@
+    if (!user) {
+      user = { id: randomId(), email, email_verified_at: nowSec() };
+      await env.DB.prepare(
+        "INSERT INTO users(id,email,email_verified_at,created_at) VALUES(?,?,?,?)"
+      ).bind(user.id, email, nowSec(), nowSec()).run();
+    }
+    await env.DB.prepare(
+      "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
     ).bind(payload.sub, user.id, nowSec()).run();
   }
   const token = await createSession(env, user.id);
@@ -90,10 +98,3 @@ const LYNK_TEST_EVENTS = new Set(
 
 // Diagnostik webhook: bentuk payload saja (nama field/tipe/panjang,
 // kehadiran field, panjang signature) — nilai payload, email,
-// token, dan signature tidak pernah dicatat. Masuk console log
-// (Workers Logs) + audit_log D1 (action lynk_webhook_diag,
-// dibatasi 120/jam supaya endpoint publik tidak mengisi DB).
-// Kegagalan pencatatan tidak boleh menggagalkan webhook.
-async function logWebhookDiag(env, diag) {
-  try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
-  try {

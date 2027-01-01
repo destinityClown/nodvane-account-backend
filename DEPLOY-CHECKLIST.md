@@ -18,8 +18,8 @@ google/email/checkout masih `false`.
 - [x] D1 dibuat owner, schema diterapkan, database_id diisi.
 - [x] LYNK_MERCHANT_KEY secret owner. RESEND_API_KEY + ADMIN_TOKEN
       belum terkonfirmasi; nilai tidak lewat chat/repo.
-- [ ] Uji beban login PBKDF2 di Workers Free; keputusan Paid
-      bila kena limit CPU.
+- [x] PBKDF2 server 100.000 (cap runtime Workers; 600k terbukti
+      register live 500, keputusan Limes 1 Jan 2027).
 - [ ] Uji: register/login/Google/tautan email, checkout dua plan,
       webhook palsu ditolak, webhook ganda idempoten, refund
       manual hitung ulang, sync put/get/delete->get 404,
