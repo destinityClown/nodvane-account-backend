@@ -3,7 +3,8 @@
 // Binding wajib: D1 binding bernama DB (Settings > Bindings).
 // Vars (bukan secret): GOOGLE_CLIENT_ID, LYNK_CHECKOUT_URL_MONTHLY, LYNK_CHECKOUT_URL_PERMANENT,
 //   LYNK_BLOCK_MONTHLY, LYNK_BLOCK_PERMANENT, MAIL_FROM
-// Secrets (Settings > Variables and Secrets, tipe Secret): LYNK_MERCHANT_KEY, BREVO_API_KEY (atau RESEND_API_KEY), ADMIN_TOKEN
+// Secrets (Settings > Variables and Secrets, tipe Secret): LYNK_MERCHANT_KEY, BREVO_API_KEY (atau RESEND_API_KEY), ADMIN_TOKEN,
+//   SYNC_ENCRYPTION_KEY (base64 32 byte; tanpa ini /auth/config sync=false dan PUT/GET /sync/session v2 menjawab 503)
 // API key Lynk TIDAK dibutuhkan. Tanpa konfigurasi lengkap endpoint terkait menjawab 501.
 // DIHASILKAN MEKANIS dari src/core.js + src/index.js oleh scripts/build-paste.mjs.
 // JANGAN edit manual: ubah src/, lalu npm run build:paste.
@@ -16,7 +17,12 @@ const PLANS = {
   permanent: { id: "permanent", priceIdr: 49000, durationDays: null },
 };
 const OFFLINE_GRACE_DAYS = 7;
-const SYNC_BLOB_MAX_BYTES = 256 * 1024;
+// Sync sesi otomatis v2 (keputusan Limes 1 Jan 2027): tanpa tombol,
+// tanpa passphrase. Payload JSON sesi maks ~384 KiB; server
+// mengenkripsi AES-256-GCM dengan secret SYNC_ENCRYPTION_KEY.
+// BUKAN end-to-end: operator pemegang secret + DB teknis bisa
+// membuka isi sesi. Lihat THREAT-MODEL.md.
+const SYNC_PAYLOAD_MAX_BYTES = 384 * 1024;
 // PBKDF2-HMAC-SHA256 100.000: cap runtime Cloudflare Workers
 // WebCrypto (di atas 100k deriveBits melempar NotSupportedError,
 // terbukti register live 500 pada 600k, 1 Jan 2027). Di bawah
@@ -25,12 +31,7 @@ const SYNC_BLOB_MAX_BYTES = 256 * 1024;
 const PASSWORD_PBKDF2_ITERATIONS = 100000;
 const PASSWORD_MIN_LENGTH = 10;
 const PASSWORD_MAX_LENGTH = 256;
-// Passphrase sync dibuka di HP, bukan server. Server hanya menolak
-// metadata KDF lemah supaya blob tidak bisa diserang offline murah.
-const SYNC_KDF = {
-  argon2id: { minMemoryKiB: 65536, minIterations: 3, minParallelism: 1 },
-  pbkdf2Sha256: { minIterations: 600000 },
-};
+
 
 const enc = new TextEncoder();
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -99,6 +100,3 @@ async function verifyPassword(password, stored) {
 // tetap sumber kebenaran saat online.
 function premiumStatus(row, at = nowSec()) {
   if (!row || row.revoked_at) {
-    return { premium: false, plan: null, premiumUntil: null, graceUntil: null, checkedAt: at };
-  }
-  if (row.plan === "permanent") {

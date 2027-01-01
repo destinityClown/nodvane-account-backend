@@ -1,3 +1,55 @@
+  const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
+  let header, payload;
+  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return err(400, "token tidak valid"); }
+  if (header.alg !== "RS256" || payload.aud !== env.GOOGLE_CLIENT_ID ||
+      !["accounts.google.com", "https://accounts.google.com"].includes(payload.iss) ||
+      payload.exp <= nowSec() || payload.email_verified !== true) return err(401, "token ditolak");
+  // kid tak dikenal pada cache segar = rotasi kunci Google: refresh
+  // JWKS SEKALI lalu cari lagi. Fetch timeout -> 502 jujur.
+  const fetchJwks = async () => {
+    try {
+      const r = await fetchWithTimeout(env, "https://www.googleapis.com/oauth2/v3/certs");
+      if (!r.ok) return false;
+      const data = await r.json();
+      if (!Array.isArray(data?.keys)) return false;
+      jwksCache = { at: Date.now(), keys: data.keys.slice(0, 32) };
+      return true;
+    } catch { return false; }
+  };
+  let refreshed = false;
+  if (Date.now() - jwksCache.at > 3600e3) {
+    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    refreshed = true;
+  }
+  let jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  if (!jwk && !refreshed) {
+    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    jwk = jwksCache.keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) return err(401, "kunci google tidak dikenal");
+  let ok = false;
+  try {
+    const key = await crypto.subtle.importKey("jwk", jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key,
+      base64UrlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  } catch { return err(401, "tanda tangan google tidak valid"); }
+  if (!ok) return err(401, "tanda tangan google tidak valid");
+  const email = normalizeEmail(payload.email);
+  if (!email || !payload.sub) return err(401, "token ditolak");
+  let ident = await env.DB.prepare(
+    "SELECT user_id FROM identities WHERE provider='google' AND subject=?").bind(payload.sub).first();
+  let user;
+  if (ident) {
+    user = await env.DB.prepare("SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
+      .bind(ident.user_id).first();
+    if (!user) return err(401, "akun tidak aktif");
+  } else {
+    // Penautan hanya ke akun email yang SUDAH terverifikasi. Akun
+    // email belum terverifikasi tidak digabung diam-diam.
+    user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL")
+      .bind(email).first();
+    if (user && !user.email_verified_at) return err(409, "email terdaftar belum terverifikasi");
     if (!user) {
       user = { id: randomId(), email, email_verified_at: nowSec() };
       await env.DB.prepare(
@@ -44,57 +96,3 @@ async function checkout(req, env, user) {
   if (pending) await env.DB.prepare(
     "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
     .bind(pending.id).run();
-  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
-  const orderId = randomToken(18);
-  try {
-    await env.DB.prepare(
-      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
-    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
-  } catch {
-    // Race dua checkout bersamaan: unique pending menang satu,
-    // yang kalah memakai order pemenang, bukan order kedua.
-    const winner = await env.DB.prepare(
-      "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
-      "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
-    if (!winner) throw new HttpError(500, "checkout gagal");
-    const url = new URL(base);
-    url.searchParams.set("utm_source", "nodvane");
-    url.searchParams.set("utm_content", winner.id);
-    return json({ orderId: winner.id, plan: plan.id, priceIdr: winner.price_idr,
-      checkoutUrl: url.toString(), reused: true });
-  }
-  const url = new URL(base);
-  url.searchParams.set("utm_source", "nodvane");
-  url.searchParams.set("utm_content", orderId);
-  await audit(env, user.id, "checkout_create", plan.id);
-  return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr, checkoutUrl: url.toString() });
-}
-
-// Body webhook dibaca longgar: JSON, form-urlencoded, atau kosong.
-// Ping Test URL Lynk tidak membawa X-Lynk-Signature dan bentuk
-// payload-nya tidak didokumentasikan FAQ resmi (hanya wajib balas
-// 200), jadi ping dikenali dari event test ATAU ketiadaan total
-// field pembayaran + signature. Ping tidak mengubah apa pun.
-// Event pembayaran tetap wajib field lengkap + signature resmi.
-async function webhookBody(req) {
-  const declared = Number(req.headers.get("content-length") ?? 0);
-  if (declared > WEBHOOK_BODY_MAX_BYTES) throw new HttpError(413, "body terlalu besar");
-  const text = await req.text().catch(() => "");
-  if (new TextEncoder().encode(text).length > WEBHOOK_BODY_MAX_BYTES)
-    throw new HttpError(413, "body terlalu besar");
-  const meta = { bodyChars: text.length, parse: "empty" };
-  if (!text.trim()) return { body: {}, meta, raw: text };
-  try {
-    const v = JSON.parse(text);
-    meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
-    return { body: v && typeof v === "object" ? v : {}, meta, raw: text };
-  } catch {
-    meta.parse = "form";
-    return { body: Object.fromEntries(new URLSearchParams(text)), meta, raw: text };
-  }
-}
-const LYNK_TEST_EVENTS = new Set(
-  ["test_event", "test", "ping", "test.ping", "webhook.test", "webhook_test"]);
-
-// Diagnostik webhook: bentuk payload saja (nama field/tipe/panjang,
-// kehadiran field, panjang signature) — nilai payload, email,

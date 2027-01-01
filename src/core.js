@@ -6,7 +6,12 @@ export const PLANS = {
   permanent: { id: "permanent", priceIdr: 49000, durationDays: null },
 };
 export const OFFLINE_GRACE_DAYS = 7;
-export const SYNC_BLOB_MAX_BYTES = 256 * 1024;
+// Sync sesi otomatis v2 (keputusan Limes 1 Jan 2027): tanpa tombol,
+// tanpa passphrase. Payload JSON sesi maks ~384 KiB; server
+// mengenkripsi AES-256-GCM dengan secret SYNC_ENCRYPTION_KEY.
+// BUKAN end-to-end: operator pemegang secret + DB teknis bisa
+// membuka isi sesi. Lihat THREAT-MODEL.md.
+export const SYNC_PAYLOAD_MAX_BYTES = 384 * 1024;
 // PBKDF2-HMAC-SHA256 100.000: cap runtime Cloudflare Workers
 // WebCrypto (di atas 100k deriveBits melempar NotSupportedError,
 // terbukti register live 500 pada 600k, 1 Jan 2027). Di bawah
@@ -15,12 +20,7 @@ export const SYNC_BLOB_MAX_BYTES = 256 * 1024;
 export const PASSWORD_PBKDF2_ITERATIONS = 100000;
 export const PASSWORD_MIN_LENGTH = 10;
 export const PASSWORD_MAX_LENGTH = 256;
-// Passphrase sync dibuka di HP, bukan server. Server hanya menolak
-// metadata KDF lemah supaya blob tidak bisa diserang offline murah.
-export const SYNC_KDF = {
-  argon2id: { minMemoryKiB: 65536, minIterations: 3, minParallelism: 1 },
-  pbkdf2Sha256: { minIterations: 600000 },
-};
+
 
 const enc = new TextEncoder();
 export const nowSec = () => Math.floor(Date.now() / 1000);
@@ -256,19 +256,72 @@ export function safeEventName(v) {
   return typeof v === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(v) ? v : null;
 }
 
-export function validateSyncMetadata(meta) {
-  if (!meta || typeof meta !== "object") return "metadata wajib";
-  if (meta.version !== 1) return "versi tidak dikenal";
-  if (meta.cipher !== "aes-256-gcm" && meta.cipher !== "xchacha20poly1305") return "cipher tidak dikenal";
-  if (typeof meta.salt !== "string" || meta.salt.length < 22 || meta.salt.length > 64) return "salt tidak valid";
-  if (typeof meta.nonce !== "string" || meta.nonce.length < 16 || meta.nonce.length > 64) return "nonce tidak valid";
-  const kdf = meta.kdf ?? {};
-  if (kdf.name === "argon2id") {
-    const m = SYNC_KDF.argon2id;
-    if (!(kdf.memoryKiB >= m.minMemoryKiB && kdf.iterations >= m.minIterations &&
-          kdf.parallelism >= m.minParallelism)) return "argon2id terlalu lemah";
-  } else if (kdf.name === "pbkdf2-sha256") {
-    if (!(kdf.iterations >= SYNC_KDF.pbkdf2Sha256.minIterations)) return "pbkdf2 terlalu lemah";
-  } else return "kdf tidak dikenal";
+// --- Sync sesi v2: enkripsi server-side AES-256-GCM ---
+// linkId mengidentifikasi set sesi Muse yang tertaut ke akun
+// Nodvane ini. Update hanya boleh dari linkId yang sama; linkId
+// beda ditolak 409 supaya set lokal lain tidak menimpa sesi
+// tersimpan. Mengganti tautan wajib DELETE eksplisit dulu.
+export const SYNC_LINK_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
+export function validSyncLinkId(v) {
+  return typeof v === "string" && SYNC_LINK_ID_RE.test(v);
+}
+// Payload wajib string JSON objek (bukan array/skalar/kosong).
+// Mengembalikan pesan error, atau null bila valid. Ukuran dicek
+// terpisah sebagai 413 di handler.
+export function validateSyncPayload(payload) {
+  if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
+  let parsed;
+  try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return "payload wajib objek JSON";
   return null;
+}
+// Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
+// 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
+// tidak pernah menyimpan plaintext sebagai gantinya.
+export function parseSyncEncryptionKey(value) {
+  if (typeof value !== "string") return null;
+  const t = value.trim();
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(t) || t.length % 4 === 1) return null;
+  try {
+    const bytes = base64UrlDecode(t);
+    return bytes.length === 32 ? bytes : null;
+  } catch { return null; }
+}
+async function syncCryptoKey(keyBytes, usage) {
+  return crypto.subtle.importKey("raw", keyBytes,
+    { name: "AES-GCM" }, false, [usage]);
+}
+// AAD = user_id: ciphertext blob user lain tidak bisa dipindah
+// ke baris user ini lalu dibuka server.
+export async function encryptSyncPayload(keyBytes, userId, payload) {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const key = await syncCryptoKey(keyBytes, "encrypt");
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce, additionalData: enc.encode(String(userId)) },
+    key, enc.encode(payload));
+  return { ciphertext: base64UrlEncode(new Uint8Array(ct)),
+    nonce: base64UrlEncode(nonce) };
+}
+export async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce) {
+  const key = await syncCryptoKey(keyBytes, "decrypt");
+  const pt = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: base64UrlDecode(nonce),
+      additionalData: enc.encode(String(userId)) },
+    key, base64UrlDecode(ciphertext));
+  return new TextDecoder().decode(pt);
+}
+// Klasifikasi metadata blob tersimpan. v2 = format sync otomatis
+// sekarang. Selain itu (v1 passphrase/KDF lama, metadata rusak
+// atau tak dikenal) = legacy: tidak dibaca, tidak ditimpa,
+// user taut ulang sesudah DELETE eksplisit.
+export function classifySyncMetadata(metadataText) {
+  let meta = null;
+  try { meta = JSON.parse(metadataText); } catch {}
+  if (meta && meta.v === 2 && meta.cipher === "aes-256-gcm" &&
+      validSyncLinkId(meta.linkId) &&
+      typeof meta.nonce === "string" && meta.nonce.length >= 16 &&
+      meta.nonce.length <= 64)
+    return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce };
+  return { kind: "legacy" };
 }

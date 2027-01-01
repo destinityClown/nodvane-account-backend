@@ -1,0 +1,70 @@
+          .bind(nowSec(), await sha256Hex(token)).run();
+        return json({ ok: true });
+      }
+      if (req.method === "POST" && path === "/premium/checkout") return await checkout(req, env, user);
+      if (req.method === "GET" && path === "/premium/status")
+        return json(premiumStatus(await entitlement(env, user.id)));
+      const orderMatch = req.method === "GET" &&
+        path.match(/^\/premium\/orders\/([^/]+)$/);
+      if (orderMatch) {
+        // Hanya order milik sendiri; order orang lain = 404 sama
+        // seperti tidak ada (bukan oracle).
+        let orderId = orderMatch[1];
+        try { orderId = decodeURIComponent(orderId); } catch {}
+        const order = orderId.length <= 128 && await env.DB.prepare(
+          "SELECT * FROM orders WHERE id=? AND user_id=?").bind(orderId, user.id).first();
+        if (!order) return err(404, "order tidak dikenal");
+        const { status, reason } = orderStatusReason(order);
+        let finalReason = reason;
+        if (status === "pending") {
+          const last = await env.DB.prepare(
+            "SELECT result FROM payment_events WHERE order_id=? ORDER BY received_at DESC LIMIT 1")
+            .bind(order.id).first();
+          if (last?.result === "rejected") finalReason = "payment_rejected";
+        }
+        return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
+          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
+          200, NO_STORE);
+      }
+      if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
+      if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
+      if (req.method === "DELETE" && path === "/sync/session") {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare(
+            "INSERT INTO sync_tombstones(user_id,deleted_at) VALUES(?,?) " +
+            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at"
+          ).bind(user.id, nowSec()),
+        ]);
+        await audit(env, user.id, "sync_deleted");
+        return json({ ok: true, deletedAt: nowSec(),
+          backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
+      }
+      if (req.method === "DELETE" && path === "/account") {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
+          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
+            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
+        ]);
+        await audit(env, user.id, "account_deleted");
+        return json({ ok: true });
+      }
+      return err(404, "tidak dikenal");
+    } catch (e) {
+      if (e instanceof HttpError) return err(e.status, e.code);
+      return err(500, "kesalahan server");
+    }
+}
+
+export default {
+  async fetch(req, env) {
+    try { return withCors(req, await handle(req, env)); }
+    catch (e) {
+      if (e instanceof HttpError) return withCors(req, err(e.status, e.code));
+      return withCors(req, err(500, "kesalahan server"));
+    }
+  },
+};

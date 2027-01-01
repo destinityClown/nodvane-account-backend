@@ -15,8 +15,11 @@ PUT/GET/DELETE /sync/session, DELETE /account,
 POST /admin/premium/revoke.
 
 `/auth/config` menyatakan kesiapan per plan
-(checkoutMonthly/checkoutPermanent, checkout = salah satu) dan
-googleClientId publik (null bila belum dikonfigurasi);
+(checkoutMonthly/checkoutPermanent, checkout = salah satu),
+googleClientId publik (null bila belum dikonfigurasi), dan
+sync (true hanya bila secret SYNC_ENCRYPTION_KEY valid 32 byte
+terpasang; sync sesi otomatis v2 tanpa passphrase, enkripsi
+AES-256-GCM server-side, bukan end-to-end — THREAT-MODEL.md);
 config/health `Cache-Control: no-store`. Checkout hanya mensyaratkan
 plan itu sendiri. Tanpa konfigurasi lengkap endpoint terkait
 menjawab 501.

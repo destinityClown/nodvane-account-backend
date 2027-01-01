@@ -44,6 +44,8 @@ async function makeUser(env, email) {
   return { me, auth: { authorization: `Bearer ${me.token}` } };
 }
 const BLOCKS = { monthly: "block-bulanan", permanent: "block-permanen" };
+// Secret sync dummy harness: base64 32 byte, BUKAN nilai produksi.
+const SYNC_SECRET = Buffer.alloc(32, 7).toString("base64");
 const PRICES = { monthly: 9000, permanent: 49000 };
 async function payOrder(env, orderId, plan, msg, extra = {}) {
   const payload = { event: "payment.received", message_id: msg,
@@ -101,14 +103,16 @@ test("alur akun -> premium webhook idempoten -> sync hapus", async () => {
   assert.equal(st.plan, "monthly");
   assert.ok(st.graceUntil <= st.premiumUntil);
 
-  const meta = { version: 1, cipher: "aes-256-gcm", salt: "a".repeat(22),
-    nonce: "b".repeat(16),
-    kdf: { name: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } };
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  const payloadSesi = JSON.stringify({ akun: ["sesi-uji-utama"] });
   r = await call(env, "PUT", "/sync/session",
-    { ciphertext: Buffer.from("ciphertext-uji").toString("base64url"), metadata: meta }, auth);
+    { linkId: "link-utama-123456", payload: payloadSesi }, auth);
   assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 1);
   r = await call(env, "GET", "/sync/session", null, auth);
-  assert.equal((await r.json()).exists, true);
+  const sesi = await r.json();
+  assert.equal(sesi.payload, payloadSesi);
+  assert.equal(sesi.linkId, "link-utama-123456");
   r = await call(env, "DELETE", "/sync/session", null, auth);
   assert.equal(r.status, 200);
   r = await call(env, "GET", "/sync/session", null, auth);
@@ -246,7 +250,7 @@ test("CORS hanya origin WebView aplikasi + konfigurasi auth jujur", async () => 
   assert.equal(r.headers.get("access-control-allow-origin"), "https://tauri.localhost");
   assert.equal(r.headers.get("cache-control"), "no-store");
   assert.deepEqual(await r.json(), { google: false, googleClientId: null, email: false,
-    checkoutMonthly: true, checkoutPermanent: true, checkout: true });
+    checkoutMonthly: true, checkoutPermanent: true, checkout: true, sync: false });
 
   r = await worker.fetch(new Request("https://backend.test/auth/config", {
     headers: { origin: "https://jahat.example" },
@@ -300,7 +304,7 @@ test("config per-plan + googleClientId publik + no-store health/config", async (
   r = await call(env, "GET", "/auth/config");
   assert.equal(r.headers.get("cache-control"), "no-store");
   assert.deepEqual(await r.json(), { google: false, googleClientId: null, email: false,
-    checkoutMonthly: true, checkoutPermanent: false, checkout: true });
+    checkoutMonthly: true, checkoutPermanent: false, checkout: true, sync: false });
   env.GOOGLE_CLIENT_ID = "123-abc.apps.googleusercontent.com";
   r = await call(env, "GET", "/auth/config");
   const cfg = await r.json();
@@ -717,38 +721,165 @@ test("gerbang tes Rp1: hanya monthly + env tes, block tetap wajib", async () => 
   assert.equal((await r.json()).premium, false);
 });
 
-test("sync guard: sesi tertaut tidak ditimpa, akun kosong lain bisa, delete membuka lagi", async () => {
+test("sync v2: taut pertama, update link sama, link beda 409 utuh, isolasi user", async () => {
   const env = makeEnv();
-  const meta = { version: 1, cipher: "aes-256-gcm", salt: "a".repeat(22),
-    nonce: "b".repeat(16),
-    kdf: { name: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } };
-  const blobA = { ciphertext: Buffer.from("enam-akun-muse").toString("base64url"), metadata: meta };
-  const blobB = { ciphertext: Buffer.from("sepuluh-akun-muse").toString("base64url"), metadata: meta };
-  const u1 = await makeUser(env, "syncguard1@example.com");
-  // PUT pertama ke akun kosong: simpan.
-  let r = await call(env, "PUT", "/sync/session", blobA, u1.auth);
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  const u1 = await makeUser(env, "syncv2-1@example.com");
+  const payloadA = JSON.stringify({ akun: ["enam-akun"], token: "TOKEN-RAHASIA-A" });
+  const payloadA2 = JSON.stringify({ akun: ["enam-akun", "baru"], token: "TOKEN-RAHASIA-A2" });
+  const payloadB = JSON.stringify({ akun: ["sepuluh-akun"] });
+  // Belum ada sesi: 404 pesan kontrak.
+  let r = await call(env, "GET", "/sync/session", null, u1.auth);
+  assert.equal(r.status, 404);
+  assert.equal((await r.json()).error, "belum ada sesi tersimpan");
+  // PUT pertama akun kosong: 200 blobVersion 1.
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-set-enam-1234", payload: payloadA }, u1.auth);
   assert.equal(r.status, 200);
   assert.equal((await r.json()).blobVersion, 1);
-  // PUT kedua isi beda: 409 sesi sudah tertaut, blob pertama utuh.
-  r = await call(env, "PUT", "/sync/session", blobB, u1.auth);
+  // Ciphertext tersimpan bukan plaintext, token tidak bocor di DB.
+  const rowA = env._db.prepare("SELECT ciphertext,metadata FROM sync_blobs").get();
+  assert.notEqual(rowA.ciphertext, payloadA);
+  assert.ok(!rowA.ciphertext.includes("TOKEN-RAHASIA-A"));
+  assert.ok(!rowA.metadata.includes("TOKEN-RAHASIA-A"));
+  assert.deepEqual(Object.keys(JSON.parse(rowA.metadata)).sort(),
+    ["cipher", "linkId", "nonce", "v"]);
+  // GET terdekripsi sama persis.
+  r = await call(env, "GET", "/sync/session", null, u1.auth);
+  let got = await r.json();
+  assert.equal(got.payload, payloadA);
+  assert.equal(got.linkId, "link-set-enam-1234");
+  assert.equal(got.blobVersion, 1);
+  assert.ok(got.updatedAt);
+  // Update link sama: version naik, GET payload baru.
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-set-enam-1234", payload: payloadA2 }, u1.auth);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 2);
+  r = await call(env, "GET", "/sync/session", null, u1.auth);
+  got = await r.json();
+  assert.equal(got.payload, payloadA2);
+  assert.equal(got.blobVersion, 2);
+  // Link beda: 409 sesi sudah tertaut, blob + version utuh, audit.
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-set-sepuluh-99", payload: payloadB }, u1.auth);
   assert.equal(r.status, 409);
   assert.equal((await r.json()).error, "sesi sudah tertaut");
   r = await call(env, "GET", "/sync/session", null, u1.auth);
-  const got = await r.json();
-  assert.equal(got.ciphertext, blobA.ciphertext);
-  assert.equal(got.blobVersion, 1);
-  // Retry isi persis sama: idempoten, bukan konflik.
-  r = await call(env, "PUT", "/sync/session", blobA, u1.auth);
-  assert.equal(r.status, 200);
-  // User lain yang kosong tetap bisa menyimpan set-nya sendiri.
-  const u2 = await makeUser(env, "syncguard2@example.com");
-  r = await call(env, "PUT", "/sync/session", blobB, u2.auth);
-  assert.equal(r.status, 200);
-  // DELETE eksplisit mengosongkan; sesudah itu PUT boleh lagi.
-  r = await call(env, "DELETE", "/sync/session", null, u1.auth);
-  assert.equal(r.status, 200);
-  r = await call(env, "PUT", "/sync/session", blobB, u1.auth);
+  got = await r.json();
+  assert.equal(got.payload, payloadA2);
+  assert.equal(got.blobVersion, 2);
+  const audit = env._db.prepare(
+    "SELECT COUNT(*) c FROM audit_log WHERE action='sync_put_conflict'").get();
+  assert.equal(audit.c, 1);
+  // Audit tidak memuat isi sesi.
+  const auditText = JSON.stringify(env._db.prepare(
+    "SELECT action,detail FROM audit_log").all());
+  assert.ok(!auditText.includes("TOKEN-RAHASIA"));
+  // User lain tidak bisa baca blob user ini; akun kosongnya
+  // sendiri bisa menaut set-nya tanpa menyentuh blob u1.
+  const u2 = await makeUser(env, "syncv2-2@example.com");
+  r = await call(env, "GET", "/sync/session", null, u2.auth);
+  assert.equal(r.status, 404);
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-set-sepuluh-99", payload: payloadB }, u2.auth);
   assert.equal(r.status, 200);
   r = await call(env, "GET", "/sync/session", null, u1.auth);
-  assert.equal((await r.json()).ciphertext, blobB.ciphertext);
+  assert.equal((await r.json()).payload, payloadA2);
+  // DELETE eksplisit membuka tautan: PUT link baru boleh, v1 lagi.
+  r = await call(env, "DELETE", "/sync/session", null, u1.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/sync/session", null, u1.auth);
+  assert.equal(r.status, 404);
+  assert.ok((await r.json()).deletedAt);
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-set-sepuluh-99", payload: payloadB }, u1.auth);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 1);
+  r = await call(env, "GET", "/sync/session", null, u1.auth);
+  assert.equal((await r.json()).payload, payloadB);
+});
+
+test("sync v2: blob legacy passphrase PUT 409 GET 410 utuh sampai DELETE", async () => {
+  const env = makeEnv();
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  const u = await makeUser(env, "synclegacy@example.com");
+  const userId = env._db.prepare("SELECT id FROM users WHERE email=?")
+    .get("synclegacy@example.com").id;
+  const legacyMeta = JSON.stringify({ version: 1, cipher: "aes-256-gcm",
+    salt: "a".repeat(22), nonce: "b".repeat(16),
+    kdf: { name: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } });
+  env._db.prepare(
+    "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?)")
+    .run(userId, "ciphertext-legacy", legacyMeta, 3, 1700000000);
+  let r = await call(env, "GET", "/sync/session", null, u.auth);
+  assert.equal(r.status, 410);
+  assert.equal((await r.json()).error, "sesi lama tidak terbaca, taut ulang");
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-baru-12345678", payload: JSON.stringify({ akun: [] }) }, u.auth);
+  assert.equal(r.status, 409);
+  assert.equal((await r.json()).error, "sesi lama, taut ulang");
+  const row = env._db.prepare("SELECT ciphertext,metadata,blob_version FROM sync_blobs").get();
+  assert.equal(row.ciphertext, "ciphertext-legacy");
+  assert.equal(row.metadata, legacyMeta);
+  assert.equal(row.blob_version, 3);
+  // DELETE eksplisit lalu taut ulang jalan.
+  r = await call(env, "DELETE", "/sync/session", null, u.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-baru-12345678", payload: JSON.stringify({ akun: ["baru"] }) }, u.auth);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 1);
+});
+
+test("sync v2: secret hilang/invalid 503 + config sync, validasi payload/linkId", async () => {
+  const env = makeEnv();
+  const u = await makeUser(env, "syncsecret@example.com");
+  const body = { linkId: "link-secret-123456", payload: JSON.stringify({ akun: [1] }) };
+  // Tanpa secret: config sync false, PUT 503, tidak ada blob tersimpan.
+  let r = await call(env, "GET", "/auth/config");
+  assert.equal((await r.json()).sync, false);
+  r = await call(env, "PUT", "/sync/session", body, u.auth);
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).error, "sync belum tersedia");
+  assert.equal(env._db.prepare("SELECT COUNT(*) c FROM sync_blobs").get().c, 0);
+  // Secret invalid (bukan 32 byte): sama 503 + sync false.
+  env.SYNC_ENCRYPTION_KEY = Buffer.alloc(16, 7).toString("base64");
+  r = await call(env, "GET", "/auth/config");
+  assert.equal((await r.json()).sync, false);
+  r = await call(env, "PUT", "/sync/session", body, u.auth);
+  assert.equal(r.status, 503);
+  // Secret valid: config sync true, PUT/GET jalan.
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  r = await call(env, "GET", "/auth/config");
+  const cfg = await r.json();
+  assert.equal(cfg.sync, true);
+  assert.equal(cfg.checkout, true);
+  r = await call(env, "PUT", "/sync/session", body, u.auth);
+  assert.equal(r.status, 200);
+  // Secret dicabut sesudah tersimpan: GET v2 503, bukan 500/plaintext.
+  delete env.SYNC_ENCRYPTION_KEY;
+  r = await call(env, "GET", "/sync/session", null, u.auth);
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).error, "sync belum tersedia");
+  r = await call(env, "PUT", "/sync/session", body, u.auth);
+  assert.equal(r.status, 503);
+  // Validasi: linkId/payload buruk 400, payload raksasa 413.
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  for (const bad of [
+    { linkId: "pendek", payload: "{}" },
+    { linkId: "ada spasi di sini!!", payload: "{}" },
+    { linkId: "link-valid-1234567", payload: "" },
+    { linkId: "link-valid-1234567", payload: "bukan json" },
+    { linkId: "link-valid-1234567", payload: "[1,2]" },
+    { linkId: "link-valid-1234567", payload: 42 },
+    { payload: "{}" },
+  ]) {
+    r = await call(env, "PUT", "/sync/session", bad, u.auth);
+    assert.equal(r.status, 400, JSON.stringify(bad).slice(0, 60));
+  }
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-secret-123456",
+      payload: JSON.stringify({ isi: "x".repeat(385 * 1024) }) }, u.auth);
+  assert.equal(r.status, 413);
 });

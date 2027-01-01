@@ -1,3 +1,6 @@
+    return { premium: false, plan: null, premiumUntil: null, graceUntil: null, checkedAt: at };
+  }
+  if (row.plan === "permanent") {
     return { premium: true, plan: "permanent", premiumUntil: null,
       graceUntil: at + OFFLINE_GRACE_DAYS * 86400, checkedAt: at };
   }
@@ -98,5 +101,3 @@ function asObject(v) {
 }
 function normalizeEvent(v) {
   if (typeof v !== "string") return null;
-  const e = v.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  if (e === "payment_received") return "payment.received";

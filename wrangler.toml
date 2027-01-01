@@ -43,4 +43,9 @@ MAIL_FROM = "Nodvane <yfujust@gmail.com>"
 # - BREVO_API_KEY       alternatif tanpa domain: single sender
 #                       terverifikasi + MAIL_FROM alamat sender itu
 # - ADMIN_TOKEN         pencabutan Premium manual refund
+# - SYNC_ENCRYPTION_KEY base64 32 byte, enkripsi sesi sync v2
+#                       server-side; tanpa ini config sync=false,
+#                       PUT/GET /sync/session v2 menjawab 503.
+#                       Secret hilang/berganti = sesi tersimpan
+#                       tidak terbaca, user taut ulang.
 # API key Lynk TIDAK dibutuhkan jalur checkout-link ini.

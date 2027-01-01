@@ -1,3 +1,54 @@
+        body: JSON.stringify({ sender, to: [{ email }], subject, textContent: text }),
+      });
+      return res.ok ? {} : { failed: true };
+    }
+    const res = await fetchWithTimeout(env, "https://api.resend.com/emails", {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject, text }),
+    });
+    return res.ok ? {} : { failed: true };
+  } catch { return { failed: true }; }
+}
+async function issueEmailToken(env, user, purpose) {
+  // Token baru membatalkan token lama tujuan sama: kode lama di
+  // email sebelumnya tidak boleh tetap hidup.
+  await env.DB.prepare(
+    "UPDATE email_tokens SET used_at=? WHERE user_id=? AND purpose=? AND used_at IS NULL"
+  ).bind(nowSec(), user.id, purpose).run();
+  const token = randomToken(24);
+  await env.DB.prepare(
+    "INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)"
+  ).bind(await sha256Hex(token), user.id, purpose, nowSec() + 3600).run();
+  return sendEmailToken(env, user.email, purpose, token);
+}
+function emailDelivery(env, sent) {
+  if (sent?.devToken || (sent && !sent.failed)) return "queued";
+  return authConfig(env).email ? "failed" : "not_configured";
+}
+
+async function register(req, env) {
+  const b = await bodyJson(req);
+  const email = normalizeEmail(b?.email);
+  if (!email || !validNewPassword(b?.password))
+    return err(400, "email/password tidak valid");
+  if (!(await rateLimit(env, `register:${email}`, 5))) return err(429, "terlalu sering");
+  // Jangan membuat akun yang tidak akan pernah bisa diverifikasi.
+  if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
+    return err(501, "email belum dikonfigurasi");
+  const existing = await env.DB.prepare(
+    "SELECT id,email,email_verified_at FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+  if (existing && !existing.email_verified_at) {
+    // Pre-hijack: siapa pun bisa mendaftar ulang email orang lain
+    // sebelum pemilik memverifikasi. Password TIDAK boleh ditimpa;
+    // hanya kode verifikasi baru dikirim ke pemilik email. Pemilik
+    // yang lupa password awal: verifikasi dulu, lalu request-reset.
+    const sent = await issueEmailToken(env, existing, "verify");
+    return json({ ok: true, emailDelivery: emailDelivery(env, sent),
+      ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
+  }
+  // Jawaban sama untuk email terverifikasi: jangan jadi oracle akun.
+  if (existing) return json({ ok: true, emailDelivery: "queued" }, 202);
   const user = { id: randomId(), email };
   await env.DB.prepare(
     "INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)"
@@ -46,55 +97,3 @@ async function googleLogin(req, env) {
     return err(400, "token tidak valid");
   const parts = b.idToken.split(".");
   if (parts.length !== 3) return err(400, "token tidak valid");
-  const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
-  let header, payload;
-  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return err(400, "token tidak valid"); }
-  if (header.alg !== "RS256" || payload.aud !== env.GOOGLE_CLIENT_ID ||
-      !["accounts.google.com", "https://accounts.google.com"].includes(payload.iss) ||
-      payload.exp <= nowSec() || payload.email_verified !== true) return err(401, "token ditolak");
-  // kid tak dikenal pada cache segar = rotasi kunci Google: refresh
-  // JWKS SEKALI lalu cari lagi. Fetch timeout -> 502 jujur.
-  const fetchJwks = async () => {
-    try {
-      const r = await fetchWithTimeout(env, "https://www.googleapis.com/oauth2/v3/certs");
-      if (!r.ok) return false;
-      const data = await r.json();
-      if (!Array.isArray(data?.keys)) return false;
-      jwksCache = { at: Date.now(), keys: data.keys.slice(0, 32) };
-      return true;
-    } catch { return false; }
-  };
-  let refreshed = false;
-  if (Date.now() - jwksCache.at > 3600e3) {
-    if (!(await fetchJwks())) return err(502, "jwks google gagal");
-    refreshed = true;
-  }
-  let jwk = jwksCache.keys.find((k) => k.kid === header.kid);
-  if (!jwk && !refreshed) {
-    if (!(await fetchJwks())) return err(502, "jwks google gagal");
-    jwk = jwksCache.keys.find((k) => k.kid === header.kid);
-  }
-  if (!jwk) return err(401, "kunci google tidak dikenal");
-  let ok = false;
-  try {
-    const key = await crypto.subtle.importKey("jwk", jwk,
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-    ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key,
-      base64UrlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
-  } catch { return err(401, "tanda tangan google tidak valid"); }
-  if (!ok) return err(401, "tanda tangan google tidak valid");
-  const email = normalizeEmail(payload.email);
-  if (!email || !payload.sub) return err(401, "token ditolak");
-  let ident = await env.DB.prepare(
-    "SELECT user_id FROM identities WHERE provider='google' AND subject=?").bind(payload.sub).first();
-  let user;
-  if (ident) {
-    user = await env.DB.prepare("SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
-      .bind(ident.user_id).first();
-    if (!user) return err(401, "akun tidak aktif");
-  } else {
-    // Penautan hanya ke akun email yang SUDAH terverifikasi. Akun
-    // email belum terverifikasi tidak digabung diam-diam.
-    user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL")
-      .bind(email).first();
-    if (user && !user.email_verified_at) return err(409, "email terdaftar belum terverifikasi");

@@ -5,8 +5,11 @@
 -- D1 backend Akun & Premium Nodvane. Terdeploy: Worker + D1
 -- nodvane-account live; /auth/config live google/email/checkout
 -- masih false (1 Jan 2027), pembayaran nyata belum teruji.
--- Prinsip: server tidak menyimpan sesi Muse polos, passphrase,
--- password polos, token sesi polos, atau API key Lynk.
+-- Prinsip: server tidak menyimpan sesi Muse polos, password
+-- polos, token sesi polos, atau API key Lynk. Sesi sync v2
+-- tersimpan sebagai ciphertext AES-256-GCM server-side (secret
+-- SYNC_ENCRYPTION_KEY di Worker, bukan di DB/repo): BUKAN
+-- end-to-end, operator pemegang secret + DB bisa membukanya.
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
@@ -75,12 +78,14 @@ CREATE TABLE IF NOT EXISTS payment_events (
   received_at INTEGER NOT NULL
 );
 
--- Blob sync sesi Muse: ciphertext saja. Metadata KDF/cipher publik
--- per desain; passphrase tidak pernah sampai server.
+-- Blob sync sesi Muse v2: ciphertext AES-256-GCM server-side.
+-- Metadata {v:2,cipher,linkId,nonce}; tanpa passphrase. Baris
+-- legacy v1 (metadata kdf/passphrase) tidak dibaca/ditimpa:
+-- GET 410, PUT 409, sampai DELETE eksplisit lalu taut ulang.
 CREATE TABLE IF NOT EXISTS sync_blobs (
   user_id TEXT PRIMARY KEY REFERENCES users(id),
-  ciphertext TEXT NOT NULL,        -- base64url, maks 256 KiB terdekode
-  metadata TEXT NOT NULL,          -- JSON versi/cipher/kdf/salt/nonce
+  ciphertext TEXT NOT NULL,        -- base64url AES-256-GCM, payload maks ~384 KiB
+  metadata TEXT NOT NULL,          -- JSON {v:2,cipher,linkId,nonce}
   blob_version INTEGER NOT NULL,   -- monoton naik, anti rollback diam-diam
   updated_at INTEGER NOT NULL
 );

@@ -14,7 +14,8 @@ const WORKER_HEADER = `// Nodvane backend Akun & Premium — SINGLE FILE siap pa
 // Binding wajib: D1 binding bernama DB (Settings > Bindings).
 // Vars (bukan secret): GOOGLE_CLIENT_ID, LYNK_CHECKOUT_URL_MONTHLY, LYNK_CHECKOUT_URL_PERMANENT,
 //   LYNK_BLOCK_MONTHLY, LYNK_BLOCK_PERMANENT, MAIL_FROM
-// Secrets (Settings > Variables and Secrets, tipe Secret): LYNK_MERCHANT_KEY, BREVO_API_KEY (atau RESEND_API_KEY), ADMIN_TOKEN
+// Secrets (Settings > Variables and Secrets, tipe Secret): LYNK_MERCHANT_KEY, BREVO_API_KEY (atau RESEND_API_KEY), ADMIN_TOKEN,
+//   SYNC_ENCRYPTION_KEY (base64 32 byte; tanpa ini /auth/config sync=false dan PUT/GET /sync/session v2 menjawab 503)
 // API key Lynk TIDAK dibutuhkan. Tanpa konfigurasi lengkap endpoint terkait menjawab 501.
 // DIHASILKAN MEKANIS dari src/core.js + src/index.js oleh scripts/build-paste.mjs.
 // JANGAN edit manual: ubah src/, lalu npm run build:paste.

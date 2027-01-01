@@ -1,3 +1,47 @@
+    return reply("test", json({ ok: true, test: true }));
+  if (!env.LYNK_MERCHANT_KEY)
+    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
+  if (!p.messageId || !p.refId || p.grandTotal == null)
+    return reply("missing_fields",
+      json({ error: "field webhook kurang", diag: { event: diag.event, fields: diag.fields, shape: diag.shape } }, 400));
+  // V2 resmi: HMAC timestamp+newline+raw body, toleransi 5 menit.
+  // Bila header v2 hadir wajib lolos v2 (tanpa fallback downgrade
+  // ke v1). V1 hanya untuk delivery lama tanpa header v2.
+  let signatureVersion = null;
+  if (givenV2 || timestamp) {
+    if (!(await verifyLynkSignatureV2(timestamp, raw, givenV2, env.LYNK_MERCHANT_KEY)))
+      return reply("bad_signature_v2", err(401, "tanda tangan tidak valid"));
+    signatureVersion = "v2";
+  } else {
+    const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
+    if (!timingSafeEqual(expected, given.toLowerCase()))
+      return reply("bad_signature", err(401, "tanda tangan tidak valid"));
+    signatureVersion = "v1";
+  }
+  diag.signatureVersion = signatureVersion;
+  // Sample Test URL: payment.received bertanda TEST, signed seperti
+  // asli. Jawab 200 sesudah signature lolos, jangan fulfil.
+  if (p.messageTitle === "TEST Webhook POST")
+    return reply("test_signed", json({ ok: true, test: true }));
+  if (p.event !== "payment.received" && p.event !== "payment.expired")
+    return reply("ignored", json({ ok: true, ignored: p.event }));
+  // Event rejected BUKAN duplicate permanen: delivery ulang dengan
+  // payload/konfigurasi yang sudah benar diproses lagi. Applied /
+  // duplicate tetap duplicate, aktivasi tidak pernah dua kali
+  // (gerbang status order paid di bawah).
+  const seen = await env.DB.prepare("SELECT result FROM payment_events WHERE message_id=?")
+    .bind(String(p.messageId)).first();
+  if (seen && seen.result !== "rejected")
+    return reply("duplicate", json({ ok: true, duplicate: true }));
+  const order = p.orderToken
+    ? await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(p.orderToken).first() : null;
+  const record = (result) => env.DB.prepare(
+    "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
+    "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
+    "result=excluded.result,received_at=excluded.received_at"
+  ).bind(String(p.messageId), order?.id ?? null, p.event, result, nowSec()).run();
+  if (!order) { await record("rejected"); return reply("rejected_order", err(422, "order tidak dikenal")); }
+  if (p.event === "payment.expired") {
     await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
       .bind(order.id).run();
     await record("applied");
@@ -30,46 +74,3 @@
   // bersamaan harga produk bulanan kembali Rp9.000.
   const testMin = Number(env.LYNK_TEST_MIN_AMOUNT_IDR);
   const minAmount = order.plan === "monthly" &&
-      Number.isInteger(testMin) && testMin >= 1 && testMin < order.price_idr
-    ? testMin : order.price_idr;
-  const expectedBlock = planConfig(env, order.plan).block;
-  const amount = Number(p.customerPay ?? p.grandTotal);
-  if (!Number.isFinite(amount) || amount < minAmount ||
-      (!expectedBlock || String(p.blockId ?? "").trim() !== expectedBlock)) {
-    await record("rejected");
-    return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
-  }
-  const paidAt = nowSec();
-  const duplicateEntitlement = (await entitlement(env, order.user_id))?.plan === "permanent";
-  await env.DB.batch([
-    env.DB.prepare("UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=? WHERE id=? AND status='pending'")
-      .bind(String(p.refId), paidAt, order.id),
-    // Entitlement hanya bila transisi order benar-benar terjadi
-    // (race expired-vs-received tidak bocor), stacking di SQL agar
-    // dua monthly bersamaan tidak saling menimpa.
-    env.DB.prepare(
-      "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
-      "SELECT ?,?,?,NULL,NULL,? WHERE EXISTS(SELECT 1 FROM orders WHERE id=? AND status='paid' AND lynk_ref_id=?) " +
-      "ON CONFLICT(user_id) DO UPDATE SET " +
-      "plan=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN 'permanent' ELSE excluded.plan END," +
-      "premium_until=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN NULL " +
-      "WHEN excluded.plan='permanent' THEN NULL " +
-      "WHEN entitlements.plan='monthly' AND entitlements.revoked_at IS NULL AND entitlements.premium_until>? " +
-      "THEN entitlements.premium_until+2592000 ELSE excluded.premium_until END," +
-      "revoked_at=NULL,revoke_reason=NULL,updated_at=excluded.updated_at"
-    ).bind(order.user_id, order.plan,
-      order.plan === "permanent" ? null : paidAt + 2592000, paidAt,
-      order.id, String(p.refId), paidAt),
-    env.DB.prepare(
-      "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
-      "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
-      "result=excluded.result,received_at=excluded.received_at"
-    ).bind(String(p.messageId), order.id, p.event, "applied", nowSec()),
-  ]);
-  const after = await env.DB.prepare("SELECT status,lynk_ref_id FROM orders WHERE id=?")
-    .bind(order.id).first();
-  if (after?.status !== "paid" || after.lynk_ref_id !== String(p.refId)) {
-    await record("rejected");
-    return reply("rejected_race", err(422, "order tidak lagi pending"));
-  }
-  await audit(env, order.user_id,

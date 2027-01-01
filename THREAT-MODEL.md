@@ -1,29 +1,66 @@
-# Model ancaman Akun & Premium Nodvane (31 Des 2026)
+# Model ancaman Akun & Premium Nodvane (1 Jan 2027, sync v2)
 
 Keputusan Limes yang dikunci: login Google+email, Premium via akun
-tanpa kode (Rp9.000/30 hari, Rp49.000 permanen), sync sesi Muse
-fitur pilihan mati bawaan hanya sesi bukan chat, passphrase
-terpisah hilang tidak pulih, lima kunci tampilan tetap Premium,
-tenggang offline 7 hari, email disamarkan.
+tanpa kode (Rp9.000/30 hari, Rp49.000 permanen), multi-akun,
+sync sesi Muse otomatis tanpa tombol dan tanpa passphrase,
+per akun Nodvane hanya status Gratis/Premium + satu sesi Muse
+tertaut, lima kunci tampilan tetap Premium, tenggang offline
+7 hari, email disamarkan.
+
+## Model sync v2 (jujur, bukan end-to-end)
+- Aplikasi mengirim payload JSON sesi Muse ke server lewat HTTPS
+  sesudah login akun Nodvane. Server mengenkripsi AES-256-GCM
+  dengan secret `SYNC_ENCRYPTION_KEY` (base64 32 byte, secret
+  Worker, tidak di repo/DB/aplikasi), AAD = user_id, nonce acak
+  per tulisan. DB hanya menyimpan ciphertext base64url +
+  metadata `{v:2,cipher:"aes-256-gcm",linkId,nonce}`.
+- Ini BUKAN enkripsi end-to-end dan bukan zero-knowledge:
+  operator yang memegang secret Worker + isi DB secara teknis
+  bisa membuka sesi tersimpan. Klaim publik tidak boleh menyebut
+  sync ini end-to-end/terenkripsi dari ujung ke ujung.
+- Tanpa passphrase berarti tidak ada lagi kunci yang hanya
+  diketahui pengguna. Perlindungan sesi tersimpan = keamanan
+  akun Nodvane (login Google/email) + secret server + HTTPS.
+- Secret hilang/berganti: sesi tersimpan tidak terbaca lagi
+  (GET menjawab 410 taut ulang; secret hilang/invalid menjawab
+  503 dan `/auth/config` sync=false). Pemulihan = pengguna
+  DELETE lalu taut ulang dari perangkat yang sesinya masih ada.
+  Secret wajib dicadangkan owner di luar repo; rotasi secret
+  tanpa re-enkripsi = semua sesi tersimpan hangus.
+- Blob legacy v1 (enkripsi passphrase di HP, metadata KDF):
+  tidak dibaca dan tidak ditimpa. GET 410 "sesi lama tidak
+  terbaca, taut ulang", PUT 409 "sesi lama, taut ulang", utuh
+  sampai DELETE eksplisit, sesudah itu taut ulang v2.
+- Tautan set sesi: akun kosong PUT pertama tersimpan; update
+  hanya dari linkId yang sama (version naik); linkId beda 409
+  "sesi sudah tertaut" dan blob lama utuh, pengguna memakai
+  akun Nodvane kosong lain atau DELETE eksplisit dulu. Ini
+  mencegah set lokal lain menimpa sesi tersimpan diam-diam.
 
 ## Aset
 1. Sesi Muse pengguna (paling sensitif: membuka akun Muse).
 2. Akun Nodvane + status Premium.
 3. Uang pembayaran Lynk.
+4. Secret `SYNC_ENCRYPTION_KEY` (membuka semua sesi tersimpan
+   bila digabung isi DB).
 
 ## Ancaman dan jawaban
-- Pengambilalihan ganda: akun Nodvane bocor memberi Premium +
-  ciphertext sesi. Ciphertext diserang offline tanpa batas server.
-  Jawaban: enkripsi di HP (AES-256-GCM/XChaCha20-Poly1305),
-  passphrase terpisah dari login, KDF minimum ditegakkan server
-  pada metadata (Argon2id 64MiB/t3 atau PBKDF2-SHA256 600k),
-  peringatan UI sebelum menyalakan, passphrase minimum di aplikasi
-  (wajib ditegakkan sisi aplikasi, belum terbukti), unduh blob
-  dibatasi laju + audit. Sisa risiko: passphrase lemah tetap bisa
-  ditebak offline. Tidak bisa dihilangkan, hanya dinyatakan.
-- Server/DB bocor: isi DB = hash password PBKDF2 100k (cap runtime Workers, di bawah OWASP 600k), hash token
+- Akun Nodvane diambil alih: penyerang mendapat status Premium
+  dan bisa GET sesi Muse terdekripsi dari server (server yang
+  membuka, bukan penyerang). Tidak ada passphrase yang menahan.
+  Jawaban yang ada: login Google/email terverifikasi, rate limit
+  login/register/sync, audit tanpa isi sesi, email disamarkan.
+  Sisa risiko ini nyata dan diterima keputusan sync otomatis;
+  wajib dinyatakan apa adanya ke pengguna, bukan disembunyikan.
+- DB bocor tanpa secret: isi DB = hash password PBKDF2 100k
+  (cap runtime Workers, di bawah OWASP 600k), hash token
   sesi/email, ciphertext sesi, status Premium, order. Tidak ada
-  sesi polos, passphrase, password polos, API key Lynk.
+  sesi polos, password polos, API key Lynk. Ciphertext tanpa
+  secret tidak terbaca.
+- DB + secret bocor bersama: semua sesi tersimpan bisa dibuka.
+  Secret hanya di konfigurasi Worker owner; tidak pernah di
+  repo, aplikasi, chat, atau log. Audit/log tidak memuat isi
+  sesi, payload, ciphertext, atau secret.
 - Webhook palsu: tanda tangan resmi Lynk (v2 HMAC timestamp+body,
   v1 sha256 grandTotal+refId+message_id+MerchantKey untuk delivery
   lama) diverifikasi timing-safe, order dicocokkan token buram
@@ -47,7 +84,9 @@ tenggang offline 7 hari, email disamarkan.
   menimpa password (anti pre-hijack, hanya kode baru ke pemilik
   email), email wajib terverifikasi sebelum Premium/sync,
   penautan Google hanya ke email terverifikasi, reset password
-  mencabut semua sesi dan TIDAK memulihkan passphrase.
+  mencabut semua sesi login. Reset password tidak menghapus
+  sesi sync tersimpan; menghapusnya wajib DELETE /sync/session
+  atau DELETE /account.
 - Hapus sync: baris blob dihapus dari DB hidup + tombstone,
   GET sesudahnya 404. Cadangan D1 Time Travel (free 7 hari)
   kedaluwarsa sendiri; penghapusan instan dari cadangan tidak
@@ -60,13 +99,12 @@ tenggang offline 7 hari, email disamarkan.
   100.000 iterasi (600k melempar NotSupportedError, register live
   500 terbukti 1 Jan 2027; Workers Paid tidak menaikkan cap ini).
   Keputusan Limes 1 Jan 2027: turun ke 100.000, di bawah OWASP
-  600k, kompensasi rate-limit login/register. KDF passphrase sync
-  di HP tetap 600k (bukan server).
+  600k, kompensasi rate-limit login/register.
 - Kuota free: 100k request/hari akun, D1 5jt baca/100k tulis
   per hari. Cukup awal 1000 pengguna (dugaan, bukan bukti);
   pantau, upgrade sebelum jebol.
 
 ## Yang tidak dilindungi
-HP pengguna yang sudah dikuasai penyerang, passphrase yang
-dibagikan pengguna, akun Google/email pengguna yang diambil alih
-di penyedianya, sesi Muse yang dicabut Meta.
+HP pengguna yang sudah dikuasai penyerang, akun Google/email
+pengguna yang diambil alih di penyedianya, operator server yang
+menyalahgunakan secret + DB, sesi Muse yang dicabut Meta.

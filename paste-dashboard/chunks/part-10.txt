@@ -1,83 +1,92 @@
-          env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
-            .bind(nowSec(), userId),
-        ]);
-        await audit(env, userId, "password_reset");
-        return json({ ok: true });
-      }
-      // Refund/chargeback: Lynk resmi hanya mendokumentasikan
-      // payment.received/expired, jadi pencabutan manual owner.
-      if (req.method === "POST" && path === "/admin/premium/revoke") {
-        // Rate limit: 20 token salah/jam per IP mengunci endpoint
-        // untuk IP itu sisa jam; panggilan admin sah maks 60/jam.
-        const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
-        if ((await rateCount(env, `admin-fail:${ip}`)) >= 20)
-          return err(429, "terlalu sering");
-        if (!env.ADMIN_TOKEN || !timingSafeEqual(
-          req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN)) {
-          await rateLimit(env, `admin-fail:${ip}`, Number.MAX_SAFE_INTEGER);
-          return err(401, "ditolak");
-        }
-        if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
-        const b = await bodyJson(req);
-        if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
-          return err(400, "orderId wajib");
-        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
-        if (!order) return err(404, "order tidak dikenal");
-        // Uang masuk tanpa fulfilment (expired dibayar telat) yang
-        // sudah di-refund manual di Lynk: tandai refunded, entitlement
-        // tidak disentuh.
-        if (order.status === "expired" ||
-            (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
-          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
-            .bind(order.id).run();
-          await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
-          return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
-        }
-        // Hanya order paid yang bisa di-refund. Refunded = idempoten.
-        if (order.status !== "paid" && order.status !== "refunded")
-          return err(409, "order belum paid");
-        const alreadyRefunded = order.status === "refunded";
-        if (!alreadyRefunded)
-          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
-            .bind(order.id).run();
-        // Entitlement dihitung ulang dari order paid tersisa:
-        // refund satu bulanan tidak mencabut bulanan lain, refund
-        // permanen jatuh kembali ke bulanan yang masih paid.
-        const paidOrders = await env.DB.prepare(
-          "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
-          "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
-        const next = recomputeEntitlement(paidOrders.results ?? paidOrders);
-        const reason = String(b?.reason ?? "refund").slice(0, 100);
-        await env.DB.prepare(
-          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
-          "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
-          "premium_until=excluded.premium_until,revoked_at=excluded.revoked_at," +
-          "revoke_reason=excluded.revoke_reason,updated_at=excluded.updated_at"
-        ).bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
-          next ? null : nowSec(), next ? null : reason, nowSec()).run();
-        if (!alreadyRefunded) await audit(env, order.user_id, "premium_revoked", order.id);
-        return json({ ok: true, alreadyRefunded,
-          ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
-      }
+  const { ciphertext, nonce } = await encryptSyncPayload(key, user.id, b.payload);
+  const metadata = JSON.stringify(
+    { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce });
+  const at = nowSec();
+  // Upsert kondisional atomik: insert akun kosong, atau update
+  // HANYA bila blob tersimpan v2 dengan linkId sama. Race dua PUT
+  // link beda ke akun kosong: satu menang, kalah tidak menimpa.
+  // Blob legacy tidak pernah tertimpa jalur ini.
+  await env.DB.prepare(
+    "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
+    "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext," +
+    "metadata=excluded.metadata,blob_version=sync_blobs.blob_version+1," +
+    "updated_at=excluded.updated_at " +
+    "WHERE json_extract(sync_blobs.metadata,'$.v')=2 " +
+    "AND json_extract(sync_blobs.metadata,'$.linkId')=?"
+  ).bind(user.id, ciphertext, metadata, 1, at, b.linkId).run();
+  const row = await env.DB.prepare(
+    "SELECT ciphertext,metadata,blob_version,updated_at FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  const stored = row ? classifySyncMetadata(row.metadata) : { kind: "legacy" };
+  if (!row || stored.kind !== "v2" || stored.linkId !== b.linkId) {
+    // Kalah race link beda/legacy: jawab sesuai blob pemenang,
+    // blob itu utuh. (Race link SAMA: tulisan kita tertimpa
+    // update link yang sama = sukses last-write-wins, bukan 409.)
+    const cls = stored;
+    await audit(env, user.id, "sync_put_conflict",
+      cls.kind === "legacy" ? "legacy" : "link-beda");
+    return err(409, cls.kind === "legacy" ? "sesi lama, taut ulang" : "sesi sudah tertaut");
+  }
+  await env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id).run();
+  await audit(env, user.id, "sync_put", `v${row.blob_version} ${payloadBytes}B`);
+  return json({ ok: true, blobVersion: row.blob_version, updatedAt: row.updated_at });
+}
 
-      const user = await requireUser(req, env);
-      if (!user) return err(401, "belum masuk");
-      if (req.method === "GET" && path === "/me")
-        return json(mePayload(user, await entitlement(env, user.id)));
-      if (req.method === "POST" && path === "/auth/logout") {
-        const token = (req.headers.get("authorization") ?? "").slice(7);
-        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
-          .bind(nowSec(), await sha256Hex(token)).run();
+async function syncGet(env, user) {
+  if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
+  const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  if (!blob) {
+    const tomb = await env.DB.prepare(
+      "SELECT deleted_at FROM sync_tombstones WHERE user_id=?").bind(user.id).first();
+    return json({ error: "belum ada sesi tersimpan", exists: false,
+      deletedAt: tomb?.deleted_at ?? null }, 404);
+  }
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind === "legacy")
+    return err(410, "sesi lama tidak terbaca, taut ulang");
+  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
+  if (!key) return err(503, "sync belum tersedia");
+  let payload;
+  try {
+    payload = await decryptSyncPayload(key, user.id, blob.ciphertext, cls.nonce);
+  } catch {
+    // Secret berganti/rusak atau ciphertext diubah: sesi tersimpan
+    // tidak terbaca, user taut ulang (DELETE lalu PUT). Bukan 500.
+    return err(410, "sesi tersimpan tidak terbaca, taut ulang");
+  }
+  return json({ exists: true, payload, linkId: cls.linkId,
+    blobVersion: blob.blob_version, updatedAt: blob.updated_at });
+}
+
+async function handle(req, env) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    try {
+      if (req.method === "OPTIONS") return corsPreflight(req);
+      if (path === "/health")
+        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
+      if (req.method === "GET" && path === "/auth/config")
+        return json(authConfig(env), 200, NO_STORE);
+      if (req.method === "POST" && path === "/auth/register") return await register(req, env);
+      if (req.method === "POST" && path === "/auth/login") return await login(req, env);
+      if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
+      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
+        return req.method === "GET" ? json({ ok: true, test: true }) : await lynkWebhook(req, env);
+      if (req.method === "POST" && path === "/auth/verify-email") {
+        const b = await bodyJson(req);
+        const userId = await consumeEmailToken(env, b?.token, "verify");
+        if (!userId) return err(400, "token tidak valid");
+        await env.DB.prepare("UPDATE users SET email_verified_at=? WHERE id=?")
+          .bind(nowSec(), userId).run();
         return json({ ok: true });
       }
-      if (req.method === "POST" && path === "/premium/checkout") return await checkout(req, env, user);
-      if (req.method === "GET" && path === "/premium/status")
-        return json(premiumStatus(await entitlement(env, user.id)));
-      const orderMatch = req.method === "GET" &&
-        path.match(/^\/premium\/orders\/([^/]+)$/);
-      if (orderMatch) {
-        // Hanya order milik sendiri; order orang lain = 404 sama
-        // seperti tidak ada (bukan oracle).
-        let orderId = orderMatch[1];
-        try { orderId = decodeURIComponent(orderId); } catch {}
-        const order = orderId.length <= 128 && await env.DB.prepare(
+      if (req.method === "POST" && path === "/auth/request-reset") {
+        const b = await bodyJson(req);
+        const email = normalizeEmail(b?.email);
+        const user = email && await env.DB.prepare(
+          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+        if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
+          return err(501, "email belum dikonfigurasi");
+        let sent = null;
+        if (user && await rateLimit(env, `reset:${email}`, 5)) sent = await issueEmailToken(env, user, "reset");

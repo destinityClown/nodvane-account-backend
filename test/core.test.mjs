@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   PLANS, PASSWORD_PBKDF2_ITERATIONS, maskEmail, hashPassword, verifyPassword, premiumStatus,
-  applyPlan, lynkSignature, lynkSignatureV2, verifyLynkSignatureV2, parseLynkWebhook, payloadShape, validateSyncMetadata,
+  applyPlan, lynkSignature, lynkSignatureV2, verifyLynkSignatureV2, parseLynkWebhook, payloadShape,
+  validSyncLinkId, validateSyncPayload, parseSyncEncryptionKey,
+  encryptSyncPayload, decryptSyncPayload, classifySyncMetadata,
 } from "../src/core.js";
 
 test("harga keputusan owner", () => {
@@ -66,18 +68,44 @@ test("parse webhook: utm_content order token", () => {
   assert.deepEqual(p, { event: "payment.received", messageId: "M1", messageTitle: null,
     refId: "R1", grandTotal: 9000, customerPay: null, blockId: "B1", orderToken: "ORD1" });
 });
-test("metadata sync lemah ditolak", () => {
-  const base = { version: 1, cipher: "aes-256-gcm",
-    salt: "a".repeat(22), nonce: "b".repeat(16) };
-  assert.equal(validateSyncMetadata({ ...base,
-    kdf: { name: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } }), null);
-  assert.ok(validateSyncMetadata({ ...base,
-    kdf: { name: "argon2id", memoryKiB: 8192, iterations: 1, parallelism: 1 } }));
-  assert.ok(validateSyncMetadata({ ...base, kdf: { name: "pbkdf2-sha256", iterations: 1000 } }));
-  assert.equal(validateSyncMetadata({ ...base,
-    kdf: { name: "pbkdf2-sha256", iterations: 600000 } }), null);
-  assert.ok(validateSyncMetadata({ ...base, cipher: "rc4",
-    kdf: { name: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } }));
+test("sync v2: linkId + payload + secret + enkripsi AAD user", async () => {
+  assert.ok(validSyncLinkId("a".repeat(16)));
+  assert.ok(validSyncLinkId("Link_123-ABCxyz09"));
+  assert.ok(!validSyncLinkId("pendek"));
+  assert.ok(!validSyncLinkId("a".repeat(129)));
+  assert.ok(!validSyncLinkId("ada spasi di sini!!"));
+  assert.ok(!validSyncLinkId(1234567890123456));
+  assert.equal(validateSyncPayload('{"akun":[]}'), null);
+  assert.ok(validateSyncPayload(""));
+  assert.ok(validateSyncPayload("bukan json"));
+  assert.ok(validateSyncPayload("[1,2]"));
+  assert.ok(validateSyncPayload("42"));
+  assert.ok(validateSyncPayload(null));
+  // Secret dummy tes: base64 tepat 32 byte valid, selain itu null.
+  const dummy = Buffer.alloc(32, 7).toString("base64");
+  const key = parseSyncEncryptionKey(dummy);
+  assert.equal(key.length, 32);
+  assert.equal(parseSyncEncryptionKey(undefined), null);
+  assert.equal(parseSyncEncryptionKey(""), null);
+  assert.equal(parseSyncEncryptionKey(Buffer.alloc(16, 7).toString("base64")), null);
+  assert.equal(parseSyncEncryptionKey("bukan base64!!"), null);
+  const payload = JSON.stringify({ sesi: "rahasia-uji", akun: [1, 2] });
+  const { ciphertext, nonce } = await encryptSyncPayload(key, "user-1", payload);
+  assert.ok(!ciphertext.includes("rahasia"));
+  assert.equal(await decryptSyncPayload(key, "user-1", ciphertext, nonce), payload);
+  // AAD user lain / kunci lain: gagal buka, bukan plaintext.
+  await assert.rejects(decryptSyncPayload(key, "user-2", ciphertext, nonce));
+  await assert.rejects(decryptSyncPayload(
+    parseSyncEncryptionKey(Buffer.alloc(32, 9).toString("base64")),
+    "user-1", ciphertext, nonce));
+  // Klasifikasi: v2 dikenali, legacy v1/rusak = legacy.
+  assert.deepEqual(classifySyncMetadata(JSON.stringify(
+    { v: 2, cipher: "aes-256-gcm", linkId: "a".repeat(16), nonce: "b".repeat(16) })),
+    { kind: "v2", linkId: "a".repeat(16), nonce: "b".repeat(16) });
+  assert.equal(classifySyncMetadata(JSON.stringify(
+    { version: 1, cipher: "aes-256-gcm", salt: "a".repeat(22),
+      nonce: "b".repeat(16), kdf: { name: "argon2id" } })).kind, "legacy");
+  assert.equal(classifySyncMetadata("bukan json").kind, "legacy");
 });
 
 test("parse webhook: JSON-string bersarang + varian field", () => {
