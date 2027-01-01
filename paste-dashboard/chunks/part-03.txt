@@ -21,20 +21,32 @@ function corsPreflight(req) {
     "vary": "Origin, Access-Control-Request-Headers",
   } });
 }
+function planConfig(env, planId) {
+  // Nilai dashboard di-trim + URL wajib https valid; URL/block kedua
+  // plan sama persis = salah paste, kedua plan tidak siap.
+  const rawUrl = planId === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
+  const rawBlock = planId === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  const block = typeof rawBlock === "string" ? rawBlock.trim() : "";
+  let valid = Boolean(env.LYNK_MERCHANT_KEY && url && block);
+  try { valid = valid && new URL(url).protocol === "https:"; } catch { valid = false; }
+  const otherUrl = String(planId === "monthly" ? env.LYNK_CHECKOUT_URL_PERMANENT ?? "" : env.LYNK_CHECKOUT_URL_MONTHLY ?? "").trim();
+  const otherBlock = String(planId === "monthly" ? env.LYNK_BLOCK_PERMANENT ?? "" : env.LYNK_BLOCK_MONTHLY ?? "").trim();
+  if ((url && url === otherUrl) || (block && block === otherBlock)) valid = false;
+  return { ready: valid, url, block };
+}
 function authConfig(env) {
   // Per plan: satu plan siap tidak menunggu plan lain. googleClientId
   // publik (bukan secret) supaya aplikasi bisa memulai login Google;
   // null bila belum dikonfigurasi owner.
-  const checkoutMonthly = Boolean(env.LYNK_MERCHANT_KEY &&
-    env.LYNK_CHECKOUT_URL_MONTHLY && env.LYNK_BLOCK_MONTHLY);
-  const checkoutPermanent = Boolean(env.LYNK_MERCHANT_KEY &&
-    env.LYNK_CHECKOUT_URL_PERMANENT && env.LYNK_BLOCK_PERMANENT);
+  const checkoutMonthly = planConfig(env, "monthly").ready;
+  const checkoutPermanent = planConfig(env, "permanent").ready;
   const googleClientId = typeof env.GOOGLE_CLIENT_ID === "string" &&
     env.GOOGLE_CLIENT_ID.trim() ? env.GOOGLE_CLIENT_ID.trim() : null;
   return {
     google: Boolean(googleClientId),
     googleClientId,
-    email: Boolean(env.RESEND_API_KEY && env.MAIL_FROM),
+    email: Boolean(env.MAIL_FROM && (env.RESEND_API_KEY || env.BREVO_API_KEY)),
     checkoutMonthly,
     checkoutPermanent,
     checkout: checkoutMonthly || checkoutPermanent,
@@ -92,23 +104,3 @@ async function createSession(env, userId) {
   return token;
 }
 async function requireUser(req, env) {
-  const auth = req.headers.get("authorization") ?? "";
-  if (!auth.startsWith("Bearer ")) return null;
-  const row = await env.DB.prepare(
-    "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id " +
-    "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.deleted_at IS NULL"
-  ).bind(await sha256Hex(auth.slice(7)), nowSec()).first();
-  return row ?? null;
-}
-async function entitlement(env, userId) {
-  return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
-}
-function mePayload(user, ent) {
-  return { emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
-    ...premiumStatus(ent) };
-}
-
-// Email transaksional: adapter Resend hanya bila secret owner terisi.
-// Tanpa itu token tidak bocor ke respons (kecuali ALLOW_DEV_TOKENS=1
-// di lingkungan uji lokal, jangan pernah di produksi).
-async function sendEmailToken(env, email, purpose, token) {

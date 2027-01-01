@@ -1,13 +1,60 @@
-        checkoutUrl: url.toString(), reused: true });
-    }
-    if (pending) await env.DB.prepare(
-      "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-      .bind(pending.id).run();
+    ).bind(payload.sub, user.id, nowSec()).run();
   }
+  const token = await createSession(env, user.id);
+  await audit(env, user.id, "login_google");
+  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+}
+
+async function checkout(req, env, user) {
+  const b = await bodyJson(req);
+  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
+  if (!plan) return err(400, "plan tidak dikenal");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const base = planConfig(env, plan.id).url;
+  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
+  // memblokir plan yang sudah siap.
+  if (!planCheckoutReady(env, plan.id) || !base)
+    return err(501, "pembayaran belum dikonfigurasi");
+  const currentEnt = await entitlement(env, user.id);
+  // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
+  if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
+    return err(409, "Premium permanen sudah aktif");
+  // Order pending segar plan ini dipakai ulang untuk KEDUA plan,
+  // bukan order kedua yang bisa ikut terbayar (dobel bayar).
+  // Pending kedaluwarsa/harga snapshot beda ditutup, order baru.
+  const pending = await env.DB.prepare(
+    "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+    "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+  if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
+      pending.price_idr === plan.priceIdr) {
+    const url = new URL(base);
+    url.searchParams.set("utm_source", "nodvane");
+    url.searchParams.set("utm_content", pending.id);
+    return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
+      checkoutUrl: url.toString(), reused: true });
+  }
+  if (pending) await env.DB.prepare(
+    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+    .bind(pending.id).run();
+  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
   const orderId = randomToken(18);
-  await env.DB.prepare(
-    "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
-  ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+  try {
+    await env.DB.prepare(
+      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
+    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+  } catch {
+    // Race dua checkout bersamaan: unique pending menang satu,
+    // yang kalah memakai order pemenang, bukan order kedua.
+    const winner = await env.DB.prepare(
+      "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+      "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+    if (!winner) throw new HttpError(500, "checkout gagal");
+    const url = new URL(base);
+    url.searchParams.set("utm_source", "nodvane");
+    url.searchParams.set("utm_content", winner.id);
+    return json({ orderId: winner.id, plan: plan.id, priceIdr: winner.price_idr,
+      checkoutUrl: url.toString(), reused: true });
+  }
   const url = new URL(base);
   url.searchParams.set("utm_source", "nodvane");
   url.searchParams.set("utm_content", orderId);
@@ -50,50 +97,3 @@ const LYNK_TEST_EVENTS = new Set(
 async function logWebhookDiag(env, diag) {
   try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
   try {
-    if (await rateLimit(env, "lynk-diag", 120))
-      await env.DB.prepare(
-        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
-      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
-  } catch {}
-}
-
-async function lynkWebhook(req, env) {
-  const { body, meta, raw } = await webhookBody(req);
-  const p = parseLynkWebhook(body);
-  const given = (req.headers.get("x-lynk-signature") ?? "").trim();
-  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
-  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
-  const diag = {
-    method: req.method,
-    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
-    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
-    ...meta,
-    event: safeEventName(p.event),
-    fields: {
-      messageId: p.messageId == null ? null : typeof p.messageId,
-      refId: p.refId == null ? null : typeof p.refId,
-      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
-      blockId: p.blockId != null, orderToken: p.orderToken != null,
-      customerPay: p.customerPay == null ? null : typeof p.customerPay,
-    },
-    signaturePresent: !!given, signatureLength: given.length,
-    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
-    timestampPresent: !!timestamp,
-    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
-    shape: payloadShape(body).slice(0, 1200),
-  };
-  const reply = async (outcome, response) => {
-    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
-    return response;
-  };
-  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
-  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
-  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given && !givenV2))
-    return reply("test", json({ ok: true, test: true }));
-  if (!env.LYNK_MERCHANT_KEY)
-    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
-  if (!p.messageId || !p.refId || p.grandTotal == null)
-    return reply("missing_fields",
-      json({ error: "field webhook kurang", diag: { event: diag.event, fields: diag.fields, shape: diag.shape } }, 400));
-  // V2 resmi: HMAC timestamp+newline+raw body, toleransi 5 menit.
-  // Bila header v2 hadir wajib lolos v2 (tanpa fallback downgrade

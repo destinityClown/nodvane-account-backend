@@ -1,7 +1,8 @@
 # Worker backend Akun & Premium Nodvane — TERDEPLOY (Worker + D1
-# nodvane-account, health ok). Live /auth/config google/email/
-# checkout masih false; gerbang pembayaran nyata di
-# DEPLOY-CHECKLIST.md belum lolos, jangan klaim Premium bisa dibeli.
+# nodvane-account, health ok). Live /auth/config google=true
+# (terverifikasi 1 Jan 2027), email Brevo sender terverifikasi, checkout masih false; gerbang
+# pembayaran nyata di DEPLOY-CHECKLIST.md belum lolos, jangan klaim
+# Premium bisa dibeli.
 name = "nodvane-account"
 main = "src/index.js"
 workers_dev = true
@@ -19,15 +20,17 @@ database_id = "6b27a68e-d95e-48ca-88f3-82b00b4b4b92"
 
 [vars]
 # Bukan secret. Isi dari produk Lynk owner + Google Cloud owner.
-# GOOGLE_CLIENT_ID = ""
+GOOGLE_CLIENT_ID = "151352108955-1fav9ge9ci9hkc4uu8m0bec4t3n5ojcj.apps.googleusercontent.com"
 # LYNK_CHECKOUT_URL_MONTHLY = ""     produk Rp9.000 / 30 hari
 # LYNK_CHECKOUT_URL_PERMANENT = ""   produk Rp49.000 permanen
 # LYNK_BLOCK_MONTHLY = ""
 # LYNK_BLOCK_PERMANENT = ""
-# MAIL_FROM = ""
+MAIL_FROM = "Nodvane <yfujust@gmail.com>"
 
 # Secret via `wrangler secret put`, TIDAK di repo/APK/chat:
 # - LYNK_MERCHANT_KEY   dari Settings > Integrations > Webhook Lynk
-# - RESEND_API_KEY      email verifikasi/reset (atau adapter lain)
+# - RESEND_API_KEY      email verifikasi/reset (domain terverifikasi)
+# - BREVO_API_KEY       alternatif tanpa domain: single sender
+#                       terverifikasi + MAIL_FROM alamat sender itu
 # - ADMIN_TOKEN         pencabutan Premium manual refund
 # API key Lynk TIDAK dibutuhkan jalur checkout-link ini.

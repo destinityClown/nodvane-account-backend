@@ -59,20 +59,32 @@ function corsPreflight(req) {
     "vary": "Origin, Access-Control-Request-Headers",
   } });
 }
+function planConfig(env, planId) {
+  // Nilai dashboard di-trim + URL wajib https valid; URL/block kedua
+  // plan sama persis = salah paste, kedua plan tidak siap.
+  const rawUrl = planId === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
+  const rawBlock = planId === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  const block = typeof rawBlock === "string" ? rawBlock.trim() : "";
+  let valid = Boolean(env.LYNK_MERCHANT_KEY && url && block);
+  try { valid = valid && new URL(url).protocol === "https:"; } catch { valid = false; }
+  const otherUrl = String(planId === "monthly" ? env.LYNK_CHECKOUT_URL_PERMANENT ?? "" : env.LYNK_CHECKOUT_URL_MONTHLY ?? "").trim();
+  const otherBlock = String(planId === "monthly" ? env.LYNK_BLOCK_PERMANENT ?? "" : env.LYNK_BLOCK_MONTHLY ?? "").trim();
+  if ((url && url === otherUrl) || (block && block === otherBlock)) valid = false;
+  return { ready: valid, url, block };
+}
 function authConfig(env) {
   // Per plan: satu plan siap tidak menunggu plan lain. googleClientId
   // publik (bukan secret) supaya aplikasi bisa memulai login Google;
   // null bila belum dikonfigurasi owner.
-  const checkoutMonthly = Boolean(env.LYNK_MERCHANT_KEY &&
-    env.LYNK_CHECKOUT_URL_MONTHLY && env.LYNK_BLOCK_MONTHLY);
-  const checkoutPermanent = Boolean(env.LYNK_MERCHANT_KEY &&
-    env.LYNK_CHECKOUT_URL_PERMANENT && env.LYNK_BLOCK_PERMANENT);
+  const checkoutMonthly = planConfig(env, "monthly").ready;
+  const checkoutPermanent = planConfig(env, "permanent").ready;
   const googleClientId = typeof env.GOOGLE_CLIENT_ID === "string" &&
     env.GOOGLE_CLIENT_ID.trim() ? env.GOOGLE_CLIENT_ID.trim() : null;
   return {
     google: Boolean(googleClientId),
     googleClientId,
-    email: Boolean(env.RESEND_API_KEY && env.MAIL_FROM),
+    email: Boolean(env.MAIL_FROM && (env.RESEND_API_KEY || env.BREVO_API_KEY)),
     checkoutMonthly,
     checkoutPermanent,
     checkout: checkoutMonthly || checkoutPermanent,
@@ -146,19 +158,37 @@ function mePayload(user, ent) {
     ...premiumStatus(ent) };
 }
 
-// Email transaksional: adapter Resend hanya bila secret owner terisi.
-// Tanpa itu token tidak bocor ke respons (kecuali ALLOW_DEV_TOKENS=1
-// di lingkungan uji lokal, jangan pernah di produksi).
+// Email transaksional: Resend (domain terverifikasi) atau Brevo
+// (single sender terverifikasi, tanpa domain sendiri). Hanya bila
+// secret owner terisi; tanpa itu token tidak bocor ke respons
+// (kecuali ALLOW_DEV_TOKENS=1 di uji lokal, jangan di produksi).
+function parseMailFrom(value) {
+  const m = /^\s*(.*?)\s*<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/.exec(value ?? "");
+  if (m) return { name: m[1] || "Nodvane", email: m[2] };
+  const bare = String(value ?? "").trim();
+  return /^[^<>\s]+@[^<>\s]+$/.test(bare) ? { name: "Nodvane", email: bare } : null;
+}
 async function sendEmailToken(env, email, purpose, token) {
   if (env.ALLOW_DEV_TOKENS === "1") return { devToken: token };
-  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return null;
+  if (!env.MAIL_FROM || (!env.RESEND_API_KEY && !env.BREVO_API_KEY)) return null;
   const subject = purpose === "verify" ? "Verifikasi email Nodvane" : "Reset password Nodvane";
+  const text = `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.`;
   try {
+    if (env.BREVO_API_KEY) {
+      const sender = parseMailFrom(env.MAIL_FROM);
+      if (!sender) return { failed: true };
+      const res = await fetchWithTimeout(env, "https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json",
+          accept: "application/json" },
+        body: JSON.stringify({ sender, to: [{ email }], subject, textContent: text }),
+      });
+      return res.ok ? {} : { failed: true };
+    }
     const res = await fetchWithTimeout(env, "https://api.resend.com/emails", {
       method: "POST",
       headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject,
-        text: `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.` }),
+      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject, text }),
     });
     return res.ok ? {} : { failed: true };
   } catch { return { failed: true }; }
@@ -319,10 +349,10 @@ async function googleLogin(req, env) {
 
 async function checkout(req, env, user) {
   const b = await bodyJson(req);
-  const plan = PLANS[b?.plan];
+  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
   if (!plan) return err(400, "plan tidak dikenal");
   if (!user.email_verified_at) return err(403, "email belum diverifikasi");
-  const base = plan.id === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
+  const base = planConfig(env, plan.id).url;
   // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
   // memblokir plan yang sudah siap.
   if (!planCheckoutReady(env, plan.id) || !base)
@@ -331,29 +361,42 @@ async function checkout(req, env, user) {
   // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
   if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
     return err(409, "Premium permanen sudah aktif");
-  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
-  if (plan.id === "permanent") {
-    // Order permanen pending yang masih hidup dipakai ulang, bukan
-    // order kedua yang bisa ikut terbayar. Pending kedaluwarsa
-    // ditutup lalu order baru dibuat.
-    const pending = await env.DB.prepare(
-      "SELECT * FROM orders WHERE user_id=? AND plan='permanent' AND status='pending' " +
-      "ORDER BY created_at DESC LIMIT 1").bind(user.id).first();
-    if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC) {
-      const url = new URL(base);
-      url.searchParams.set("utm_source", "nodvane");
-      url.searchParams.set("utm_content", pending.id);
-      return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
-        checkoutUrl: url.toString(), reused: true });
-    }
-    if (pending) await env.DB.prepare(
-      "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-      .bind(pending.id).run();
+  // Order pending segar plan ini dipakai ulang untuk KEDUA plan,
+  // bukan order kedua yang bisa ikut terbayar (dobel bayar).
+  // Pending kedaluwarsa/harga snapshot beda ditutup, order baru.
+  const pending = await env.DB.prepare(
+    "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+    "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+  if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
+      pending.price_idr === plan.priceIdr) {
+    const url = new URL(base);
+    url.searchParams.set("utm_source", "nodvane");
+    url.searchParams.set("utm_content", pending.id);
+    return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
+      checkoutUrl: url.toString(), reused: true });
   }
+  if (pending) await env.DB.prepare(
+    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+    .bind(pending.id).run();
+  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
   const orderId = randomToken(18);
-  await env.DB.prepare(
-    "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
-  ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+  try {
+    await env.DB.prepare(
+      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
+    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+  } catch {
+    // Race dua checkout bersamaan: unique pending menang satu,
+    // yang kalah memakai order pemenang, bukan order kedua.
+    const winner = await env.DB.prepare(
+      "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+      "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+    if (!winner) throw new HttpError(500, "checkout gagal");
+    const url = new URL(base);
+    url.searchParams.set("utm_source", "nodvane");
+    url.searchParams.set("utm_content", winner.id);
+    return json({ orderId: winner.id, plan: plan.id, priceIdr: winner.price_idr,
+      checkoutUrl: url.toString(), reused: true });
+  }
   const url = new URL(base);
   url.searchParams.set("utm_source", "nodvane");
   url.searchParams.set("utm_content", orderId);
@@ -501,30 +544,51 @@ async function lynkWebhook(req, env) {
   // Jumlah: grandTotal bisa memuat fee; customerPay/grandTotal di
   // bawah harga snapshot atau bukan angka wajib ditolak. Block id
   // wajib hadir DAN cocok bila block plan terkonfigurasi.
-  const expectedBlock = order.plan === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
+  const expectedBlock = planConfig(env, order.plan).block;
   const amount = Number(p.customerPay ?? p.grandTotal);
   if (!Number.isFinite(amount) || amount < order.price_idr ||
-      (expectedBlock && p.blockId !== expectedBlock)) {
+      (!expectedBlock || String(p.blockId ?? "").trim() !== expectedBlock)) {
     await record("rejected");
     return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
   }
-  const next = applyPlan(await entitlement(env, order.user_id), order.plan);
+  const paidAt = nowSec();
+  const duplicateEntitlement = (await entitlement(env, order.user_id))?.plan === "permanent";
   await env.DB.batch([
     env.DB.prepare("UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=? WHERE id=? AND status='pending'")
-      .bind(String(p.refId), nowSec(), order.id),
+      .bind(String(p.refId), paidAt, order.id),
+    // Entitlement hanya bila transisi order benar-benar terjadi
+    // (race expired-vs-received tidak bocor), stacking di SQL agar
+    // dua monthly bersamaan tidak saling menimpa.
     env.DB.prepare(
       "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
-      "VALUES(?,?,?,NULL,NULL,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
-      "premium_until=excluded.premium_until,revoked_at=NULL,revoke_reason=NULL,updated_at=excluded.updated_at"
-    ).bind(order.user_id, next.plan, next.premium_until, nowSec()),
+      "SELECT ?,?,?,NULL,NULL,? WHERE EXISTS(SELECT 1 FROM orders WHERE id=? AND status='paid' AND lynk_ref_id=?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET " +
+      "plan=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN 'permanent' ELSE excluded.plan END," +
+      "premium_until=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN NULL " +
+      "WHEN excluded.plan='permanent' THEN NULL " +
+      "WHEN entitlements.plan='monthly' AND entitlements.revoked_at IS NULL AND entitlements.premium_until>? " +
+      "THEN entitlements.premium_until+2592000 ELSE excluded.premium_until END," +
+      "revoked_at=NULL,revoke_reason=NULL,updated_at=excluded.updated_at"
+    ).bind(order.user_id, order.plan,
+      order.plan === "permanent" ? null : paidAt + 2592000, paidAt,
+      order.id, String(p.refId), paidAt),
     env.DB.prepare(
       "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
       "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
       "result=excluded.result,received_at=excluded.received_at"
     ).bind(String(p.messageId), order.id, p.event, "applied", nowSec()),
   ]);
-  await audit(env, order.user_id, "premium_activated", order.plan);
-  return reply("applied", json({ ok: true }));
+  const after = await env.DB.prepare("SELECT status,lynk_ref_id FROM orders WHERE id=?")
+    .bind(order.id).first();
+  if (after?.status !== "paid" || after.lynk_ref_id !== String(p.refId)) {
+    await record("rejected");
+    return reply("rejected_race", err(422, "order tidak lagi pending"));
+  }
+  await audit(env, order.user_id,
+    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
+    order.plan);
+  return reply("applied", json({ ok: true,
+    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
 }
 
 async function syncPut(req, env, user) {
@@ -620,8 +684,17 @@ async function handle(req, env) {
           return err(400, "orderId wajib");
         const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
         if (!order) return err(404, "order tidak dikenal");
+        // Uang masuk tanpa fulfilment (expired dibayar telat) yang
+        // sudah di-refund manual di Lynk: tandai refunded, entitlement
+        // tidak disentuh.
+        if (order.status === "expired" ||
+            (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
+          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
+            .bind(order.id).run();
+          await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
+          return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
+        }
         // Hanya order paid yang bisa di-refund. Refunded = idempoten.
-        // Pending/expired ditolak tanpa mengubah entitlement.
         if (order.status !== "paid" && order.status !== "refunded")
           return err(409, "order belum paid");
         const alreadyRefunded = order.status === "refunded";
@@ -672,8 +745,15 @@ async function handle(req, env) {
           "SELECT * FROM orders WHERE id=? AND user_id=?").bind(orderId, user.id).first();
         if (!order) return err(404, "order tidak dikenal");
         const { status, reason } = orderStatusReason(order);
+        let finalReason = reason;
+        if (status === "pending") {
+          const last = await env.DB.prepare(
+            "SELECT result FROM payment_events WHERE order_id=? ORDER BY received_at DESC LIMIT 1")
+            .bind(order.id).first();
+          if (last?.result === "rejected") finalReason = "payment_rejected";
+        }
         return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
-          status, reason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
+          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
           200, NO_STORE);
       }
       if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);

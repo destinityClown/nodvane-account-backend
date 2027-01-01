@@ -100,7 +100,7 @@ export function premiumStatus(row, at = nowSec()) {
 // Bulanan menumpuk dari akhir masa aktif (bukan dari sekarang)
 // supaya bayar lebih awal tidak membuang sisa hari.
 export function applyPlan(row, planId, at = nowSec()) {
-  const plan = PLANS[planId];
+  const plan = Object.hasOwn(PLANS, planId) ? PLANS[planId] : null;
   if (!plan) return null;
   if (planId === "permanent") return { plan: "permanent", premium_until: null };
   // Link bulanan lama yang dibayar sesudah Permanen aktif tidak

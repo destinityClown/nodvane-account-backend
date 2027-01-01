@@ -539,6 +539,32 @@ test("Resend menggantung: timeout, register jujur failed", async () => {
   } finally { globalThis.fetch = origFetch; }
 });
 
+test("Brevo single-sender: config email true + kirim bentuk API benar", async () => {
+  const env = makeEnv();
+  delete env.ALLOW_DEV_TOKENS;
+  env.BREVO_API_KEY = "test-brevo";
+  env.MAIL_FROM = "Nodvane <pengirim@example.com>";
+  let r = await call(env, "GET", "/auth/config");
+  assert.equal((await r.json()).email, true);
+  const origFetch = globalThis.fetch;
+  let seen = null;
+  globalThis.fetch = async (url, init) => {
+    seen = { url: String(url), headers: init.headers, body: JSON.parse(init.body) };
+    return new Response(JSON.stringify({ messageId: "uji" }), { status: 201 });
+  };
+  try {
+    r = await call(env, "POST", "/auth/register",
+      { email: "brevo@example.com", password: "password-uji-123" });
+    assert.equal(r.status, 202);
+    assert.equal((await r.json()).emailDelivery, "queued");
+  } finally { globalThis.fetch = origFetch; }
+  assert.equal(seen.url, "https://api.brevo.com/v3/smtp/email");
+  assert.equal(seen.headers["api-key"], "test-brevo");
+  assert.deepEqual(seen.body.sender, { name: "Nodvane", email: "pengirim@example.com" });
+  assert.deepEqual(seen.body.to, [{ email: "brevo@example.com" }]);
+  assert.match(seen.body.textContent, /Kode Nodvane:/);
+});
+
 test("Google JWKS: kid tak dikenal refresh sekali, timeout 502", async () => {
   const env = makeEnv();
   env.GOOGLE_CLIENT_ID = "client-uji";
@@ -592,4 +618,54 @@ test("Google JWKS: kid tak dikenal refresh sekali, timeout 502", async () => {
     assert.equal(r.status, 502);
     assert.ok(Date.now() - t0 < 3000);
   } finally { globalThis.fetch = origFetch; }
+});
+
+test("checkout anti-dobel: monthly reuse, plan constructor 400, config invalid", async () => {
+  const env = makeEnv();
+  const { auth } = await makeUser(env, "dobel@example.com");
+  let r = await call(env, "POST", "/premium/checkout", { plan: "constructor" }, auth);
+  assert.equal(r.status, 400);
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  const first = await r.json();
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  const second = await r.json();
+  assert.equal(second.orderId, first.orderId);
+  assert.equal(second.reused, true);
+  // URL sampah: config false, checkout 501 bukan 500.
+  env.LYNK_CHECKOUT_URL_MONTHLY = "bukan-url";
+  r = await call(env, "GET", "/auth/config");
+  assert.equal((await r.json()).checkoutMonthly, false);
+  // Block kedua plan sama = salah paste, tidak siap.
+  env.LYNK_CHECKOUT_URL_MONTHLY = "https://lynk.id/contoh/premium-bulanan";
+  env.LYNK_BLOCK_PERMANENT = env.LYNK_BLOCK_MONTHLY;
+  r = await call(env, "GET", "/auth/config");
+  const cfg = await r.json();
+  assert.equal(cfg.checkoutMonthly, false);
+  assert.equal(cfg.checkoutPermanent, false);
+});
+
+test("order rejected terlihat pemilik + admin tandai refund expired", async () => {
+  const env = makeEnv();
+  const { auth } = await makeUser(env, "reject@example.com");
+  let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
+  const { orderId } = await r.json();
+  // Bayar kurang: webhook rejected, order tetap pending + reason.
+  const payload = { event: "payment.received", message_id: "msg-kurang",
+    data: { grandTotal: 1000, message_data: { refId: "REF-kurang" },
+      items: [{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }] } };
+  const sig = await lynkSignature(1000, "REF-kurang", "msg-kurang", "test-merchant-key");
+  r = await call(env, "POST", "/webhooks/lynk", payload, { "x-lynk-signature": sig });
+  assert.equal(r.status, 422);
+  r = await call(env, "GET", `/premium/orders/${orderId}`, null, auth);
+  const order = await r.json();
+  assert.equal(order.status, "pending");
+  assert.equal(order.reason, "payment_rejected");
+  // Expired dibayar telat lalu refund manual: admin tandai refunded.
+  env._db.prepare("UPDATE orders SET status='expired' WHERE id=?").run(orderId);
+  r = await call(env, "POST", "/admin/premium/revoke", { orderId },
+    { "x-admin-token": "test-admin" });
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).noEntitlement, true);
+  r = await call(env, "GET", `/premium/orders/${orderId}`, null, auth);
+  assert.equal((await r.json()).status, "refunded");
 });

@@ -1,3 +1,50 @@
+    if (await rateLimit(env, "lynk-diag", 120))
+      await env.DB.prepare(
+        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
+      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
+  } catch {}
+}
+
+async function lynkWebhook(req, env) {
+  const { body, meta, raw } = await webhookBody(req);
+  const p = parseLynkWebhook(body);
+  const given = (req.headers.get("x-lynk-signature") ?? "").trim();
+  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
+  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
+  const diag = {
+    method: req.method,
+    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
+    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
+    ...meta,
+    event: safeEventName(p.event),
+    fields: {
+      messageId: p.messageId == null ? null : typeof p.messageId,
+      refId: p.refId == null ? null : typeof p.refId,
+      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
+      blockId: p.blockId != null, orderToken: p.orderToken != null,
+      customerPay: p.customerPay == null ? null : typeof p.customerPay,
+    },
+    signaturePresent: !!given, signatureLength: given.length,
+    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
+    timestampPresent: !!timestamp,
+    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
+    shape: payloadShape(body).slice(0, 1200),
+  };
+  const reply = async (outcome, response) => {
+    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
+    return response;
+  };
+  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
+  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
+  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given && !givenV2))
+    return reply("test", json({ ok: true, test: true }));
+  if (!env.LYNK_MERCHANT_KEY)
+    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
+  if (!p.messageId || !p.refId || p.grandTotal == null)
+    return reply("missing_fields",
+      json({ error: "field webhook kurang", diag: { event: diag.event, fields: diag.fields, shape: diag.shape } }, 400));
+  // V2 resmi: HMAC timestamp+newline+raw body, toleransi 5 menit.
+  // Bila header v2 hadir wajib lolos v2 (tanpa fallback downgrade
   // ke v1). V1 hanya untuk delivery lama tanpa header v2.
   let signatureVersion = null;
   if (givenV2 || timestamp) {
@@ -41,36 +88,3 @@
   }
   // Fail-closed: hanya order pending segar milik user aktif yang
   // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
-  // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
-  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
-  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
-  if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }
-  if (order.status !== "pending") { await record("rejected"); return reply("rejected_status", err(422, "status order tidak dikenal")); }
-  if (nowSec() - order.created_at > ORDER_PENDING_TTL_SEC) {
-    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'").bind(order.id).run();
-    await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
-  }
-  const owner = await env.DB.prepare(
-    "SELECT id FROM users WHERE id=? AND deleted_at IS NULL").bind(order.user_id).first();
-  if (!owner) { await record("rejected"); return reply("rejected_user_deleted", err(422, "akun tidak aktif")); }
-  // Jumlah: grandTotal bisa memuat fee; customerPay/grandTotal di
-  // bawah harga snapshot atau bukan angka wajib ditolak. Block id
-  // wajib hadir DAN cocok bila block plan terkonfigurasi.
-  const expectedBlock = order.plan === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
-  const amount = Number(p.customerPay ?? p.grandTotal);
-  if (!Number.isFinite(amount) || amount < order.price_idr ||
-      (expectedBlock && p.blockId !== expectedBlock)) {
-    await record("rejected");
-    return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
-  }
-  const next = applyPlan(await entitlement(env, order.user_id), order.plan);
-  await env.DB.batch([
-    env.DB.prepare("UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=? WHERE id=? AND status='pending'")
-      .bind(String(p.refId), nowSec(), order.id),
-    env.DB.prepare(
-      "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
-      "VALUES(?,?,?,NULL,NULL,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
-      "premium_until=excluded.premium_until,revoked_at=NULL,revoke_reason=NULL,updated_at=excluded.updated_at"
-    ).bind(order.user_id, next.plan, next.premium_until, nowSec()),
-    env.DB.prepare(
-      "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +

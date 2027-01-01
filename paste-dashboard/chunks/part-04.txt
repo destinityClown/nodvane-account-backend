@@ -1,12 +1,50 @@
+  const auth = req.headers.get("authorization") ?? "";
+  if (!auth.startsWith("Bearer ")) return null;
+  const row = await env.DB.prepare(
+    "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id " +
+    "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.deleted_at IS NULL"
+  ).bind(await sha256Hex(auth.slice(7)), nowSec()).first();
+  return row ?? null;
+}
+async function entitlement(env, userId) {
+  return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
+}
+function mePayload(user, ent) {
+  return { emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
+    ...premiumStatus(ent) };
+}
+
+// Email transaksional: Resend (domain terverifikasi) atau Brevo
+// (single sender terverifikasi, tanpa domain sendiri). Hanya bila
+// secret owner terisi; tanpa itu token tidak bocor ke respons
+// (kecuali ALLOW_DEV_TOKENS=1 di uji lokal, jangan di produksi).
+function parseMailFrom(value) {
+  const m = /^\s*(.*?)\s*<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/.exec(value ?? "");
+  if (m) return { name: m[1] || "Nodvane", email: m[2] };
+  const bare = String(value ?? "").trim();
+  return /^[^<>\s]+@[^<>\s]+$/.test(bare) ? { name: "Nodvane", email: bare } : null;
+}
+async function sendEmailToken(env, email, purpose, token) {
   if (env.ALLOW_DEV_TOKENS === "1") return { devToken: token };
-  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return null;
+  if (!env.MAIL_FROM || (!env.RESEND_API_KEY && !env.BREVO_API_KEY)) return null;
   const subject = purpose === "verify" ? "Verifikasi email Nodvane" : "Reset password Nodvane";
+  const text = `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.`;
   try {
+    if (env.BREVO_API_KEY) {
+      const sender = parseMailFrom(env.MAIL_FROM);
+      if (!sender) return { failed: true };
+      const res = await fetchWithTimeout(env, "https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json",
+          accept: "application/json" },
+        body: JSON.stringify({ sender, to: [{ email }], subject, textContent: text }),
+      });
+      return res.ok ? {} : { failed: true };
+    }
     const res = await fetchWithTimeout(env, "https://api.resend.com/emails", {
       method: "POST",
       headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject,
-        text: `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.` }),
+      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject, text }),
     });
     return res.ok ? {} : { failed: true };
   } catch { return { failed: true }; }
@@ -57,42 +95,3 @@ async function register(req, env) {
   const sent = await issueEmailToken(env, user, "verify");
   await audit(env, user.id, "register");
   return json({ ok: true, emailDelivery: emailDelivery(env, sent),
-    ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
-}
-
-async function consumeEmailToken(env, token, purpose) {
-  if (typeof token !== "string" || token.length < 16 || token.length > 128) return null;
-  const hash = await sha256Hex(token);
-  const row = await env.DB.prepare(
-    "SELECT * FROM email_tokens WHERE token_hash=? AND purpose=? AND used_at IS NULL AND expires_at>?"
-  ).bind(hash, purpose, nowSec()).first();
-  if (!row) return null;
-  await env.DB.prepare("UPDATE email_tokens SET used_at=? WHERE token_hash=?")
-    .bind(nowSec(), hash).run();
-  return row.user_id;
-}
-
-async function login(req, env) {
-  const b = await bodyJson(req);
-  const email = normalizeEmail(b?.email);
-  if (!email || typeof b?.password !== "string" || b.password.length > PASSWORD_MAX_LENGTH)
-    return err(400, "tidak valid");
-  if (!(await rateLimit(env, `login:${email}`, 10))) return err(429, "terlalu sering");
-  const user = await env.DB.prepare(
-    "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-  if (!user?.password_hash || !(await verifyPassword(b.password, user.password_hash)))
-    return err(401, "email atau password salah");
-  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
-  const token = await createSession(env, user.id);
-  await audit(env, user.id, "login_email");
-  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
-}
-
-// Verifikasi ID token Google RS256 terhadap JWKS Google. aud wajib
-// GOOGLE_CLIENT_ID owner; tanpa itu endpoint tertutup.
-let jwksCache = { at: 0, keys: [] };
-async function googleLogin(req, env) {
-  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
-  const b = await bodyJson(req);
-  if (typeof b?.idToken !== "string" || b.idToken.length > 8192)
-    return err(400, "token tidak valid");

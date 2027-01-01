@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS orders (
   paid_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at);
+-- Satu pending per user+plan: race checkout tidak membuat dua link payable.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_one_pending ON orders(user_id, plan) WHERE status='pending';
 
 -- Dedup webhook: message_id Lynk unik. Replay tidak mengaktifkan dua kali.
 CREATE TABLE IF NOT EXISTS payment_events (
