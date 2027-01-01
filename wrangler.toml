@@ -29,12 +29,6 @@ LYNK_CHECKOUT_URL_MONTHLY = "https://lynk.id/senshiner/m1j1xpx1y342/checkout"
 LYNK_CHECKOUT_URL_PERMANENT = "https://lynk.id/senshiner/deoev8eenzx9/checkout"
 LYNK_BLOCK_MONTHLY = "6b361f5354ca4e802c7cef38-2147-9105702200-1798709075149"
 LYNK_BLOCK_PERMANENT = "6b361f9fa453caf579e386e8-3044-3035438701-1798709151486"
-# TES Rp1 SEMENTARA: menurunkan batas minimum nominal webhook
-# HANYA plan monthly selama tes harga terendah. WAJIB DICABUT
-# (hapus baris ini) sesudah tes work, bersamaan harga produk
-# bulanan kembali Rp9.000. Tanpa var ini nominal di bawah harga
-# snapshot Rp9.000 ditolak seperti biasa.
-LYNK_TEST_MIN_AMOUNT_IDR = "1"
 MAIL_FROM = "Nodvane <yfujust@gmail.com>"
 
 # Secret via `wrangler secret put`, TIDAK di repo/APK/chat:
