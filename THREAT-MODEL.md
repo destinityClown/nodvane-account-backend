@@ -11,9 +11,13 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
 - Aplikasi mengirim payload JSON sesi Muse ke server lewat HTTPS
   sesudah login akun Nodvane. Server mengenkripsi AES-256-GCM
   dengan secret `SYNC_ENCRYPTION_KEY` (base64 32 byte, secret
-  Worker, tidak di repo/DB/aplikasi), AAD = user_id, nonce acak
-  per tulisan. DB hanya menyimpan ciphertext base64url +
-  metadata `{v:2,cipher:"aes-256-gcm",linkId,nonce}`.
+  Worker, tidak di repo/DB/aplikasi), nonce acak per tulisan.
+  AAD tulisan baru (metadata `aad:2`) = user_id + linkId +
+  blob_version: ciphertext tidak bisa dipindah antar user/tautan
+  atau di-rollback dengan metadata ditukar. Blob lama AAD
+  user_id saja tetap terbaca, termigrasi pada PUT berikutnya.
+  DB hanya menyimpan ciphertext base64url + metadata
+  `{v:2,cipher:"aes-256-gcm",linkId,nonce,aad:2}`.
 - Ini BUKAN enkripsi end-to-end dan bukan zero-knowledge:
   operator yang memegang secret Worker + isi DB secara teknis
   bisa membuka sesi tersimpan. Klaim publik tidak boleh menyebut
@@ -36,6 +40,21 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   "sesi sudah tertaut" dan blob lama utuh, pengguna memakai
   akun Nodvane kosong lain atau DELETE eksplisit dulu. Ini
   mencegah set lokal lain menimpa sesi tersimpan diam-diam.
+- Anti-rollback: PUT client baru wajib `expectedVersion` (body)
+  atau `If-Match` (header) = versi blob terakhir yang dilihat;
+  mismatch 409 "versi sesi berubah", replay payload lama tidak
+  menimpa versi baru. TRANSISI: app 0.8.27 belum mengirimnya,
+  field absen masih diterima mode legacy last-write-wins
+  (audit `legacy-no-version`) agar sync app lama tidak rusak;
+  penegakan penuh sesudah app mengirim expectedVersion.
+- Tombstone mengingat linkId yang dihapus: replay PUT linkId
+  lama sesudah DELETE ditolak 409, taut ulang wajib linkId baru.
+- Semua respons API `cache-control: no-store`. Rate limit PUT
+  sync dinilai sebelum parse body; DELETE sync/akun ber-rate-limit.
+- Anti-IDOR: user_id selalu dari token sesi, sisipan user_id di
+  body/query diabaikan; user lain tidak bisa baca/timpa/hapus
+  blob milik akun lain (terbukti tes). Token tanpa/kedaluwarsa/
+  revoked = 401.
 
 ## Aset
 1. Sesi Muse pengguna (paling sensitif: membuka akun Muse).

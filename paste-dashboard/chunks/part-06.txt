@@ -1,3 +1,18 @@
+    .bind(nowSec(), hash).run();
+  return row.user_id;
+}
+
+async function login(req, env) {
+  const b = await bodyJson(req);
+  const email = normalizeEmail(b?.email);
+  if (!email || typeof b?.password !== "string" || b.password.length > PASSWORD_MAX_LENGTH)
+    return err(400, "tidak valid");
+  if (!(await rateLimit(env, `login:${email}`, 10))) return err(429, "terlalu sering");
+  const user = await env.DB.prepare(
+    "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+  if (!user?.password_hash || !(await verifyPassword(b.password, user.password_hash)))
+    return err(401, "email atau password salah");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
   const token = await createSession(env, user.id);
   await audit(env, user.id, "login_email");
   return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
@@ -86,15 +101,3 @@ async function checkout(req, env, user) {
   if (!plan) return err(400, "plan tidak dikenal");
   if (!user.email_verified_at) return err(403, "email belum diverifikasi");
   const base = planConfig(env, plan.id).url;
-  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
-  // memblokir plan yang sudah siap.
-  if (!planCheckoutReady(env, plan.id) || !base)
-    return err(501, "pembayaran belum dikonfigurasi");
-  const currentEnt = await entitlement(env, user.id);
-  // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
-  if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
-    return err(409, "Premium permanen sudah aktif");
-  // Order pending segar plan ini dipakai ulang untuk KEDUA plan,
-  // bukan order kedua yang bisa ikut terbayar (dobel bayar).
-  // Pending kedaluwarsa/harga snapshot beda ditutup, order baru.
-  const pending = await env.DB.prepare(

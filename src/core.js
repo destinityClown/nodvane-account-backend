@@ -305,22 +305,29 @@ async function syncCryptoKey(keyBytes, usage) {
   return crypto.subtle.importKey("raw", keyBytes,
     { name: "AES-GCM" }, false, [usage]);
 }
-// AAD = user_id: ciphertext blob user lain tidak bisa dipindah
-// ke baris user ini lalu dibuka server.
-export async function encryptSyncPayload(keyBytes, userId, payload) {
+// AAD tulisan baru (metadata aad:2) = user_id + linkId +
+// blob_version: ciphertext tidak bisa dipindah antar user,
+// antar tautan, atau di-rollback ke versi lain dengan metadata
+// ditukar. Blob lama (tanpa aad) AAD-nya user_id saja; tetap
+// bisa dibaca lalu termigrasi ke aad:2 pada PUT berikutnya.
+export function syncAad(userId, linkId, blobVersion) {
+  return `nodvane-sync-v2\n${userId}\n${linkId}\n${blobVersion}`;
+}
+export async function encryptSyncPayload(keyBytes, userId, payload, aad = null) {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const key = await syncCryptoKey(keyBytes, "encrypt");
   const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce, additionalData: enc.encode(String(userId)) },
+    { name: "AES-GCM", iv: nonce,
+      additionalData: enc.encode(aad ?? String(userId)) },
     key, enc.encode(payload));
   return { ciphertext: base64UrlEncode(new Uint8Array(ct)),
     nonce: base64UrlEncode(nonce) };
 }
-export async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce) {
+export async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce, aad = null) {
   const key = await syncCryptoKey(keyBytes, "decrypt");
   const pt = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: base64UrlDecode(nonce),
-      additionalData: enc.encode(String(userId)) },
+      additionalData: enc.encode(aad ?? String(userId)) },
     key, base64UrlDecode(ciphertext));
   return new TextDecoder().decode(pt);
 }
@@ -334,7 +341,9 @@ export function classifySyncMetadata(metadataText) {
   if (meta && meta.v === 2 && meta.cipher === "aes-256-gcm" &&
       validSyncLinkId(meta.linkId) &&
       typeof meta.nonce === "string" && meta.nonce.length >= 16 &&
-      meta.nonce.length <= 64)
-    return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce };
+      meta.nonce.length <= 64 &&
+      (meta.aad === undefined || meta.aad === 2))
+    return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce,
+      aad: meta.aad === 2 ? 2 : 1 };
   return { kind: "legacy" };
 }

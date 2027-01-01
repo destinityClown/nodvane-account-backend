@@ -1,3 +1,12 @@
+  if (nowSec() - order.created_at > ORDER_PENDING_TTL_SEC) {
+    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'").bind(order.id).run();
+    await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
+  }
+  const owner = await env.DB.prepare(
+    "SELECT id FROM users WHERE id=? AND deleted_at IS NULL").bind(order.user_id).first();
+  if (!owner) { await record("rejected"); return reply("rejected_user_deleted", err(422, "akun tidak aktif")); }
+  // Jumlah: grandTotal bisa memuat fee; customerPay/grandTotal di
+  // bawah harga snapshot atau bukan angka wajib ditolak. Block id
   // wajib hadir DAN cocok bila block plan terkonfigurasi.
   // TES Rp1 SEMENTARA (1 Jan 2027): env LYNK_TEST_MIN_AMOUNT_IDR
   // menurunkan batas minimum nominal HANYA plan monthly selama tes
@@ -70,13 +79,3 @@
     ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
 }
 
-// Sync sesi otomatis v2 (keputusan Limes 1 Jan 2027): multi-akun,
-// tanpa tombol, tanpa passphrase. Per akun Nodvane hanya status
-// Gratis/Premium + satu sesi Muse tertaut (linkId). Server
-// mengenkripsi payload AES-256-GCM (secret SYNC_ENCRYPTION_KEY,
-// AAD user_id) dan hanya menyimpan ciphertext + metadata
-// {v:2,cipher,linkId,nonce}. BUKAN end-to-end: operator pemegang
-// secret + DB teknis bisa membuka isi sesi (THREAT-MODEL.md).
-// Aturan tautan: akun kosong PUT pertama simpan v1; linkId sama
-// update + version naik; linkId beda 409 blob utuh; blob legacy
-// passphrase 409 sampai DELETE eksplisit. Secret hilang/invalid:

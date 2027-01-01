@@ -316,22 +316,29 @@ async function syncCryptoKey(keyBytes, usage) {
   return crypto.subtle.importKey("raw", keyBytes,
     { name: "AES-GCM" }, false, [usage]);
 }
-// AAD = user_id: ciphertext blob user lain tidak bisa dipindah
-// ke baris user ini lalu dibuka server.
-async function encryptSyncPayload(keyBytes, userId, payload) {
+// AAD tulisan baru (metadata aad:2) = user_id + linkId +
+// blob_version: ciphertext tidak bisa dipindah antar user,
+// antar tautan, atau di-rollback ke versi lain dengan metadata
+// ditukar. Blob lama (tanpa aad) AAD-nya user_id saja; tetap
+// bisa dibaca lalu termigrasi ke aad:2 pada PUT berikutnya.
+function syncAad(userId, linkId, blobVersion) {
+  return `nodvane-sync-v2\n${userId}\n${linkId}\n${blobVersion}`;
+}
+async function encryptSyncPayload(keyBytes, userId, payload, aad = null) {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const key = await syncCryptoKey(keyBytes, "encrypt");
   const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce, additionalData: enc.encode(String(userId)) },
+    { name: "AES-GCM", iv: nonce,
+      additionalData: enc.encode(aad ?? String(userId)) },
     key, enc.encode(payload));
   return { ciphertext: base64UrlEncode(new Uint8Array(ct)),
     nonce: base64UrlEncode(nonce) };
 }
-async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce) {
+async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce, aad = null) {
   const key = await syncCryptoKey(keyBytes, "decrypt");
   const pt = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: base64UrlDecode(nonce),
-      additionalData: enc.encode(String(userId)) },
+      additionalData: enc.encode(aad ?? String(userId)) },
     key, base64UrlDecode(ciphertext));
   return new TextDecoder().decode(pt);
 }
@@ -345,8 +352,10 @@ function classifySyncMetadata(metadataText) {
   if (meta && meta.v === 2 && meta.cipher === "aes-256-gcm" &&
       validSyncLinkId(meta.linkId) &&
       typeof meta.nonce === "string" && meta.nonce.length >= 16 &&
-      meta.nonce.length <= 64)
-    return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce };
+      meta.nonce.length <= 64 &&
+      (meta.aad === undefined || meta.aad === 2))
+    return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce,
+      aad: meta.aad === 2 ? 2 : 1 };
   return { kind: "legacy" };
 }
 
@@ -364,9 +373,14 @@ const BODY_MAX_BYTES = 64 * 1024;
 // string ter-escape, jadi batas body lebih longgar dari payload.
 const SYNC_BODY_MAX_BYTES = 1024 * 1024;
 const WEBHOOK_BODY_MAX_BYTES = 256 * 1024;
+// Semua respons API no-store: respons terautentikasi (/me, GET
+// sync berisi sesi Muse, status Premium) tidak boleh singgah di
+// cache perantara/browser; respons publik pun tidak ada yang
+// perlu di-cache.
 const json = (obj, status = 200, headers = {}) =>
   new Response(JSON.stringify(obj), { status,
-    headers: { "content-type": "application/json", ...headers } });
+    headers: { "content-type": "application/json",
+      "cache-control": "no-store", ...headers } });
 const err = (status, code) => json({ error: code }, status);
 const NO_STORE = { "cache-control": "no-store" };
 class HttpError extends Error {
@@ -399,7 +413,7 @@ function corsPreflight(req) {
   return new Response(null, { status: 204, headers: {
     "access-control-allow-origin": origin,
     "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "access-control-allow-headers": "authorization, content-type",
+    "access-control-allow-headers": "authorization, content-type, if-match",
     "access-control-max-age": "86400",
     "vary": "Origin, Access-Control-Request-Headers",
   } });
@@ -974,62 +988,119 @@ async function lynkWebhook(req, env) {
 // update + version naik; linkId beda 409 blob utuh; blob legacy
 // passphrase 409 sampai DELETE eksplisit. Secret hilang/invalid:
 // 503, plaintext tidak pernah disimpan sebagai gantinya.
+// expectedVersion (body) / If-Match (header): penjaga anti-rollback
+// replay. Client baru wajib mengirim versi blob terakhir yang ia
+// lihat (dari GET/PUT sebelumnya; 0 = belum ada blob); mismatch
+// 409 dan blob utuh, payload lama tidak menimpa versi baru.
+// TRANSISI jujur: app 0.8.27 terbit belum mengirimnya, jadi field
+// absen masih diterima mode legacy last-write-wins (tercatat audit
+// legacy-no-version) supaya sync otomatis app lama tidak rusak
+// total. Penegakan penuh berlaku begitu app mengirim expectedVersion;
+// selama transisi replay oleh pemegang token sah app lama masih
+// mungkin (risiko token curian memang di luar penjaga ini).
+function parseExpectedVersion(req, b) {
+  let raw = b?.expectedVersion;
+  const ifMatch = (req.headers.get("if-match") ?? "").trim()
+    .replace(/^W\//, "").replace(/^"|"$/g, "");
+  if (ifMatch) {
+    const n = Number(ifMatch);
+    if (raw !== undefined && Number(raw) !== n) return { error: true };
+    raw = n;
+  }
+  if (raw === undefined || raw === null) return { value: null };
+  if (!Number.isInteger(raw) || raw < 0 || raw > 1e9) return { error: true };
+  return { value: raw };
+}
+
 async function syncPut(req, env, user) {
+  // Rate limit SEBELUM parse body besar: banjir PUT tidak memaksa
+  // server membaca/mengurai payload ~1 MiB berulang kali.
+  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
   const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
   if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
   const payloadErr = validateSyncPayload(b?.payload);
   if (payloadErr) return err(400, payloadErr);
   const payloadBytes = new TextEncoder().encode(b.payload).length;
   if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
-  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
-  const existing = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  if (existing) {
-    const cls = classifySyncMetadata(existing.metadata);
-    if (cls.kind === "legacy") {
-      await audit(env, user.id, "sync_put_conflict", "legacy");
-      return err(409, "sesi lama, taut ulang");
-    }
-    if (cls.linkId !== b.linkId) {
-      await audit(env, user.id, "sync_put_conflict", "link-beda");
-      return err(409, "sesi sudah tertaut");
-    }
-  }
+  const expected = parseExpectedVersion(req, b);
+  if (expected.error) return err(400, "expectedVersion tidak valid");
   const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
-  if (!key) return err(503, "sync belum tersedia");
-  const { ciphertext, nonce } = await encryptSyncPayload(key, user.id, b.payload);
-  const metadata = JSON.stringify(
-    { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce });
-  const at = nowSec();
-  // Upsert kondisional atomik: insert akun kosong, atau update
-  // HANYA bila blob tersimpan v2 dengan linkId sama. Race dua PUT
-  // link beda ke akun kosong: satu menang, kalah tidak menimpa.
-  // Blob legacy tidak pernah tertimpa jalur ini.
-  await env.DB.prepare(
-    "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
-    "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext," +
-    "metadata=excluded.metadata,blob_version=sync_blobs.blob_version+1," +
-    "updated_at=excluded.updated_at " +
-    "WHERE json_extract(sync_blobs.metadata,'$.v')=2 " +
-    "AND json_extract(sync_blobs.metadata,'$.linkId')=?"
-  ).bind(user.id, ciphertext, metadata, 1, at, b.linkId).run();
-  const row = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version,updated_at FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  const stored = row ? classifySyncMetadata(row.metadata) : { kind: "legacy" };
-  if (!row || stored.kind !== "v2" || stored.linkId !== b.linkId) {
-    // Kalah race link beda/legacy: jawab sesuai blob pemenang,
-    // blob itu utuh. (Race link SAMA: tulisan kita tertimpa
-    // update link yang sama = sukses last-write-wins, bukan 409.)
-    const cls = stored;
-    await audit(env, user.id, "sync_put_conflict",
-      cls.kind === "legacy" ? "legacy" : "link-beda");
-    return err(409, cls.kind === "legacy" ? "sesi lama, taut ulang" : "sesi sudah tertaut");
+  // CAS versi atomik di SQL (blob_version=excluded-1) sekaligus
+  // mengikat AAD user+link+versi tulisan ini. Mode legacy yang
+  // kalah race link sama mencoba lagi dengan versi segar;
+  // mode expectedVersion kalah race = 409, bukan retry diam-diam.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await env.DB.prepare(
+      "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
+      .bind(user.id).first();
+    if (existing) {
+      const cls = classifySyncMetadata(existing.metadata);
+      if (cls.kind === "legacy") {
+        await audit(env, user.id, "sync_put_conflict", "legacy");
+        return err(409, "sesi lama, taut ulang");
+      }
+      if (cls.linkId !== b.linkId) {
+        await audit(env, user.id, "sync_put_conflict", "link-beda");
+        return err(409, "sesi sudah tertaut");
+      }
+    } else {
+      // Tombstone menahan resurrection: linkId yang sudah dihapus
+      // eksplisit tidak hidup lagi lewat replay PUT lama; taut
+      // ulang hanya linkId baru.
+      const tomb = await env.DB.prepare(
+        "SELECT link_id FROM sync_tombstones WHERE user_id=?").bind(user.id).first();
+      if (tomb?.link_id && tomb.link_id === b.linkId) {
+        await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
+        return err(409, "sesi sudah dihapus, taut ulang");
+      }
+    }
+    const currentVersion = existing?.blob_version ?? 0;
+    if (expected.value !== null && expected.value !== currentVersion) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      return json({ error: "versi sesi berubah", blobVersion: currentVersion }, 409);
+    }
+    if (!key) return err(503, "sync belum tersedia");
+    const nextVersion = currentVersion + 1;
+    const { ciphertext, nonce } = await encryptSyncPayload(
+      key, user.id, b.payload, syncAad(user.id, b.linkId, nextVersion));
+    const metadata = JSON.stringify(
+      { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce, aad: 2 });
+    const at = nowSec();
+    await env.DB.prepare(
+      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext," +
+      "metadata=excluded.metadata,blob_version=excluded.blob_version," +
+      "updated_at=excluded.updated_at " +
+      "WHERE json_extract(sync_blobs.metadata,'$.v')=2 " +
+      "AND json_extract(sync_blobs.metadata,'$.linkId')=? " +
+      "AND sync_blobs.blob_version=excluded.blob_version-1"
+    ).bind(user.id, ciphertext, metadata, nextVersion, at, b.linkId).run();
+    const row = await env.DB.prepare(
+      "SELECT ciphertext,metadata,blob_version,updated_at FROM sync_blobs WHERE user_id=?")
+      .bind(user.id).first();
+    if (row && row.ciphertext === ciphertext && row.blob_version === nextVersion) {
+      await env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id).run();
+      await audit(env, user.id, "sync_put",
+        `v${row.blob_version} ${payloadBytes}B` +
+        (expected.value === null ? " legacy-no-version" : ""));
+      return json({ ok: true, blobVersion: row.blob_version,
+        updatedAt: row.updated_at, versionGuard: expected.value !== null });
+    }
+    // Kalah race: blob pemenang utuh. Mode expected = 409 versi
+    // terbaru; mode legacy ulangi dengan keadaan segar (link beda/
+    // legacy/tombstone dinilai ulang di putaran berikut).
+    if (expected.value !== null) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      return json({ error: "versi sesi berubah",
+        blobVersion: row?.blob_version ?? 0 }, 409);
+    }
   }
-  await env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id).run();
-  await audit(env, user.id, "sync_put", `v${row.blob_version} ${payloadBytes}B`);
-  return json({ ok: true, blobVersion: row.blob_version, updatedAt: row.updated_at });
+  const row = await env.DB.prepare(
+    "SELECT metadata,blob_version FROM sync_blobs WHERE user_id=?").bind(user.id).first();
+  const cls = row ? classifySyncMetadata(row.metadata) : { kind: "legacy" };
+  await audit(env, user.id, "sync_put_conflict",
+    cls.kind === "legacy" ? "legacy" : "link-beda");
+  return err(409, cls.kind === "legacy" ? "sesi lama, taut ulang" : "sesi sudah tertaut");
 }
 
 async function syncGet(env, user) {
@@ -1049,7 +1120,10 @@ async function syncGet(env, user) {
   if (!key) return err(503, "sync belum tersedia");
   let payload;
   try {
-    payload = await decryptSyncPayload(key, user.id, blob.ciphertext, cls.nonce);
+    // Blob aad:2 terikat user+link+versi; blob lama AAD user_id
+    // saja tetap terbaca, termigrasi pada PUT berikutnya.
+    payload = await decryptSyncPayload(key, user.id, blob.ciphertext, cls.nonce,
+      cls.aad === 2 ? syncAad(user.id, cls.linkId, blob.blob_version) : null);
   } catch {
     // Secret berganti/rusak atau ciphertext diubah: sesi tersimpan
     // tidak terbaca, user taut ulang (DELETE lalu PUT). Bukan 500.
@@ -1203,18 +1277,29 @@ async function handle(req, env) {
       if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
       if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
       if (req.method === "DELETE" && path === "/sync/session") {
+        if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))
+          return err(429, "terlalu sering");
+        // Tombstone mengingat linkId yang dihapus: replay PUT
+        // linkId lama ditolak, taut ulang wajib linkId baru.
+        // DELETE ulang tanpa blob tidak menghapus ingatan itu.
+        const cur = await env.DB.prepare(
+          "SELECT metadata FROM sync_blobs WHERE user_id=?").bind(user.id).first();
+        const curCls = cur ? classifySyncMetadata(cur.metadata) : null;
         await env.DB.batch([
           env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
           env.DB.prepare(
-            "INSERT INTO sync_tombstones(user_id,deleted_at) VALUES(?,?) " +
-            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at"
-          ).bind(user.id, nowSec()),
+            "INSERT INTO sync_tombstones(user_id,deleted_at,link_id) VALUES(?,?,?) " +
+            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at," +
+            "link_id=COALESCE(excluded.link_id,sync_tombstones.link_id)"
+          ).bind(user.id, nowSec(), curCls?.kind === "v2" ? curCls.linkId : null),
         ]);
         await audit(env, user.id, "sync_deleted");
         return json({ ok: true, deletedAt: nowSec(),
           backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
       }
       if (req.method === "DELETE" && path === "/account") {
+        if (!(await rateLimit(env, `account-delete:${user.id}`, 5)))
+          return err(429, "terlalu sering");
         await env.DB.batch([
           env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
           env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),

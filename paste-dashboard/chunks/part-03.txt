@@ -10,22 +10,29 @@ async function syncCryptoKey(keyBytes, usage) {
   return crypto.subtle.importKey("raw", keyBytes,
     { name: "AES-GCM" }, false, [usage]);
 }
-// AAD = user_id: ciphertext blob user lain tidak bisa dipindah
-// ke baris user ini lalu dibuka server.
-async function encryptSyncPayload(keyBytes, userId, payload) {
+// AAD tulisan baru (metadata aad:2) = user_id + linkId +
+// blob_version: ciphertext tidak bisa dipindah antar user,
+// antar tautan, atau di-rollback ke versi lain dengan metadata
+// ditukar. Blob lama (tanpa aad) AAD-nya user_id saja; tetap
+// bisa dibaca lalu termigrasi ke aad:2 pada PUT berikutnya.
+function syncAad(userId, linkId, blobVersion) {
+  return `nodvane-sync-v2\n${userId}\n${linkId}\n${blobVersion}`;
+}
+async function encryptSyncPayload(keyBytes, userId, payload, aad = null) {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const key = await syncCryptoKey(keyBytes, "encrypt");
   const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce, additionalData: enc.encode(String(userId)) },
+    { name: "AES-GCM", iv: nonce,
+      additionalData: enc.encode(aad ?? String(userId)) },
     key, enc.encode(payload));
   return { ciphertext: base64UrlEncode(new Uint8Array(ct)),
     nonce: base64UrlEncode(nonce) };
 }
-async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce) {
+async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce, aad = null) {
   const key = await syncCryptoKey(keyBytes, "decrypt");
   const pt = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: base64UrlDecode(nonce),
-      additionalData: enc.encode(String(userId)) },
+      additionalData: enc.encode(aad ?? String(userId)) },
     key, base64UrlDecode(ciphertext));
   return new TextDecoder().decode(pt);
 }
@@ -39,8 +46,10 @@ function classifySyncMetadata(metadataText) {
   if (meta && meta.v === 2 && meta.cipher === "aes-256-gcm" &&
       validSyncLinkId(meta.linkId) &&
       typeof meta.nonce === "string" && meta.nonce.length >= 16 &&
-      meta.nonce.length <= 64)
-    return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce };
+      meta.nonce.length <= 64 &&
+      (meta.aad === undefined || meta.aad === 2))
+    return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce,
+      aad: meta.aad === 2 ? 2 : 1 };
   return { kind: "legacy" };
 }
 
@@ -58,9 +67,14 @@ const BODY_MAX_BYTES = 64 * 1024;
 // string ter-escape, jadi batas body lebih longgar dari payload.
 const SYNC_BODY_MAX_BYTES = 1024 * 1024;
 const WEBHOOK_BODY_MAX_BYTES = 256 * 1024;
+// Semua respons API no-store: respons terautentikasi (/me, GET
+// sync berisi sesi Muse, status Premium) tidak boleh singgah di
+// cache perantara/browser; respons publik pun tidak ada yang
+// perlu di-cache.
 const json = (obj, status = 200, headers = {}) =>
   new Response(JSON.stringify(obj), { status,
-    headers: { "content-type": "application/json", ...headers } });
+    headers: { "content-type": "application/json",
+      "cache-control": "no-store", ...headers } });
 const err = (status, code) => json({ error: code }, status);
 const NO_STORE = { "cache-control": "no-store" };
 class HttpError extends Error {
@@ -93,16 +107,3 @@ function corsPreflight(req) {
   return new Response(null, { status: 204, headers: {
     "access-control-allow-origin": origin,
     "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "access-control-allow-headers": "authorization, content-type",
-    "access-control-max-age": "86400",
-    "vary": "Origin, Access-Control-Request-Headers",
-  } });
-}
-function planConfig(env, planId) {
-  // Nilai dashboard di-trim + URL wajib https valid; URL/block kedua
-  // plan sama persis = salah paste, kedua plan tidak siap.
-  const rawUrl = planId === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
-  const rawBlock = planId === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
-  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  const block = typeof rawBlock === "string" ? rawBlock.trim() : "";
-  let valid = Boolean(env.LYNK_MERCHANT_KEY && url && block);

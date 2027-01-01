@@ -1,3 +1,15 @@
+  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
+  // memblokir plan yang sudah siap.
+  if (!planCheckoutReady(env, plan.id) || !base)
+    return err(501, "pembayaran belum dikonfigurasi");
+  const currentEnt = await entitlement(env, user.id);
+  // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
+  if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
+    return err(409, "Premium permanen sudah aktif");
+  // Order pending segar plan ini dipakai ulang untuk KEDUA plan,
+  // bukan order kedua yang bisa ikut terbayar (dobel bayar).
+  // Pending kedaluwarsa/harga snapshot beda ditutup, order baru.
+  const pending = await env.DB.prepare(
     "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
     "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
   if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
@@ -84,17 +96,3 @@ async function lynkWebhook(req, env) {
   const p = parseLynkWebhook(body);
   const given = (req.headers.get("x-lynk-signature") ?? "").trim();
   const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
-  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
-  const diag = {
-    method: req.method,
-    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
-    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
-    ...meta,
-    event: safeEventName(p.event),
-    fields: {
-      messageId: p.messageId == null ? null : typeof p.messageId,
-      refId: p.refId == null ? null : typeof p.refId,
-      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
-      blockId: p.blockId != null, orderToken: p.orderToken != null,
-      customerPay: p.customerPay == null ? null : typeof p.customerPay,
-    },

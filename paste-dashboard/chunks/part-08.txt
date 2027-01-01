@@ -1,3 +1,17 @@
+  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
+  const diag = {
+    method: req.method,
+    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
+    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
+    ...meta,
+    event: safeEventName(p.event),
+    fields: {
+      messageId: p.messageId == null ? null : typeof p.messageId,
+      refId: p.refId == null ? null : typeof p.refId,
+      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
+      blockId: p.blockId != null, orderToken: p.orderToken != null,
+      customerPay: p.customerPay == null ? null : typeof p.customerPay,
+    },
     signaturePresent: !!given, signatureLength: given.length,
     signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
     timestampPresent: !!timestamp,
@@ -67,12 +81,3 @@
   if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
   if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }
   if (order.status !== "pending") { await record("rejected"); return reply("rejected_status", err(422, "status order tidak dikenal")); }
-  if (nowSec() - order.created_at > ORDER_PENDING_TTL_SEC) {
-    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'").bind(order.id).run();
-    await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
-  }
-  const owner = await env.DB.prepare(
-    "SELECT id FROM users WHERE id=? AND deleted_at IS NULL").bind(order.user_id).first();
-  if (!owner) { await record("rejected"); return reply("rejected_user_deleted", err(422, "akun tidak aktif")); }
-  // Jumlah: grandTotal bisa memuat fee; customerPay/grandTotal di
-  // bawah harga snapshot atau bukan angka wajib ditolak. Block id

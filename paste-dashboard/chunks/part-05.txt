@@ -1,3 +1,18 @@
+function mePayload(user, ent) {
+  return { emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
+    ...premiumStatus(ent) };
+}
+
+// Email transaksional: Resend (domain terverifikasi) atau Brevo
+// (single sender terverifikasi, tanpa domain sendiri). Hanya bila
+// secret owner terisi; tanpa itu token tidak bocor ke respons
+// (kecuali ALLOW_DEV_TOKENS=1 di uji lokal, jangan di produksi).
+function parseMailFrom(value) {
+  const m = /^\s*(.*?)\s*<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/.exec(value ?? "");
+  if (m) return { name: m[1] || "Nodvane", email: m[2] };
+  const bare = String(value ?? "").trim();
+  return /^[^<>\s]+@[^<>\s]+$/.test(bare) ? { name: "Nodvane", email: bare } : null;
+}
 async function sendEmailToken(env, email, purpose, token) {
   if (env.ALLOW_DEV_TOKENS === "1") return { devToken: token };
   if (!env.MAIL_FROM || (!env.RESEND_API_KEY && !env.BREVO_API_KEY)) return null;
@@ -80,18 +95,3 @@ async function consumeEmailToken(env, token, purpose) {
   ).bind(hash, purpose, nowSec()).first();
   if (!row) return null;
   await env.DB.prepare("UPDATE email_tokens SET used_at=? WHERE token_hash=?")
-    .bind(nowSec(), hash).run();
-  return row.user_id;
-}
-
-async function login(req, env) {
-  const b = await bodyJson(req);
-  const email = normalizeEmail(b?.email);
-  if (!email || typeof b?.password !== "string" || b.password.length > PASSWORD_MAX_LENGTH)
-    return err(400, "tidak valid");
-  if (!(await rateLimit(env, `login:${email}`, 10))) return err(429, "terlalu sering");
-  const user = await env.DB.prepare(
-    "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-  if (!user?.password_hash || !(await verifyPassword(b.password, user.password_hash)))
-    return err(401, "email atau password salah");
-  if (!user.email_verified_at) return err(403, "email belum diverifikasi");

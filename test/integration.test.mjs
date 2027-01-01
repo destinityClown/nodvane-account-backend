@@ -747,7 +747,7 @@ test("sync v2: taut pertama, update link sama, link beda 409 utuh, isolasi user"
   assert.ok(!rowA.ciphertext.includes("TOKEN-RAHASIA-A"));
   assert.ok(!rowA.metadata.includes("TOKEN-RAHASIA-A"));
   assert.deepEqual(Object.keys(JSON.parse(rowA.metadata)).sort(),
-    ["cipher", "linkId", "nonce", "v"]);
+    ["aad", "cipher", "linkId", "nonce", "v"]);
   // GET terdekripsi sama persis.
   r = await call(env, "GET", "/sync/session", null, u1.auth);
   let got = await r.json();
@@ -934,4 +934,212 @@ test("webhook uuid produk Lynk asli: monthly+permanent applied, uuid salah rejec
   const st2 = await r.json();
   assert.equal(st2.premium, true);
   assert.equal(st2.plan, "permanent");
+});
+
+test("hardening sync: expectedVersion anti-rollback, legacy app lama tetap jalan", async () => {
+  const env = makeEnv();
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  const u = await makeUser(env, "hard-versi@example.com");
+  const link = "link-hard-versi-123";
+  const p1 = JSON.stringify({ akun: ["v1"] });
+  const p2 = JSON.stringify({ akun: ["v2"] });
+  // Client baru: expectedVersion 0 taut pertama, 1 update.
+  let r = await call(env, "PUT", "/sync/session",
+    { linkId: link, payload: p1, expectedVersion: 0 }, u.auth);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  let body = await r.json();
+  assert.equal(body.blobVersion, 1);
+  assert.equal(body.versionGuard, true);
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: link, payload: p2, expectedVersion: 1 }, u.auth);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 2);
+  // Replay payload lama dengan expectedVersion lama: 409, blob utuh.
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: link, payload: p1, expectedVersion: 1 }, u.auth);
+  assert.equal(r.status, 409);
+  body = await r.json();
+  assert.equal(body.error, "versi sesi berubah");
+  assert.equal(body.blobVersion, 2);
+  r = await call(env, "GET", "/sync/session", null, u.auth);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.equal((await r.json()).payload, p2);
+  // If-Match header setara expectedVersion.
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: link, payload: p1 }, { ...u.auth, "if-match": '"2"' });
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 3);
+  // expectedVersion rusak: 400, bukan diam-diam legacy.
+  for (const bad of [-1, 1.5, "2", true]) {
+    r = await call(env, "PUT", "/sync/session",
+      { linkId: link, payload: p2, expectedVersion: bad }, u.auth);
+    assert.equal(r.status, 400, JSON.stringify(bad));
+  }
+  // Transisi app 0.8.27 tanpa expectedVersion: tetap jalan,
+  // ditandai versionGuard false + audit legacy-no-version.
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: link, payload: p2 }, u.auth);
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.equal(body.blobVersion, 4);
+  assert.equal(body.versionGuard, false);
+  const audit = env._db.prepare(
+    "SELECT detail FROM audit_log WHERE action='sync_put' ORDER BY id DESC LIMIT 1").get();
+  assert.ok(audit.detail.includes("legacy-no-version"));
+  // /me terautentikasi no-store.
+  r = await call(env, "GET", "/me", null, u.auth);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+});
+
+test("hardening sync: tombstone link lama, IDOR delete, user_id sisipan, token mati", async () => {
+  const env = makeEnv();
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  const a = await makeUser(env, "hard-a@example.com");
+  const b = await makeUser(env, "hard-b@example.com");
+  const aId = env._db.prepare("SELECT id FROM users WHERE email=?")
+    .get("hard-a@example.com").id;
+  const pA = JSON.stringify({ akun: ["milik-a"] });
+  let r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-milik-a-12345", payload: pA, expectedVersion: 0 }, a.auth);
+  assert.equal(r.status, 200);
+  // B DELETE (dengan user_id sisipan query+body) hanya menghapus
+  // blob B sendiri yang kosong; blob A utuh.
+  r = await call(env, "DELETE", `/sync/session?user_id=${aId}`,
+    { user_id: aId }, b.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", `/sync/session?user_id=${aId}`, null, b.auth);
+  assert.equal(r.status, 404);
+  r = await call(env, "GET", "/sync/session", null, a.auth);
+  assert.equal((await r.json()).payload, pA);
+  // B PUT dengan user_id sisipan A: tertulis ke akun B, bukan A.
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-milik-b-12345", payload: JSON.stringify({ akun: ["b"] }),
+      user_id: aId, expectedVersion: 0 }, b.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/sync/session", null, a.auth);
+  assert.equal((await r.json()).payload, pA);
+  // Tanpa token / token sampah: 401 semua jalur sync + /me.
+  for (const [m, path] of [["GET", "/sync/session"], ["PUT", "/sync/session"],
+      ["DELETE", "/sync/session"], ["GET", "/me"], ["DELETE", "/account"]]) {
+    r = await call(env, m, path, m === "PUT" ? { linkId: "link-x-1234567890", payload: "{}" } : null);
+    assert.equal(r.status, 401, `${m} ${path} tanpa token`);
+    r = await call(env, m, path, m === "PUT" ? { linkId: "link-x-1234567890", payload: "{}" } : null,
+      { authorization: "Bearer token-sampah" });
+    assert.equal(r.status, 401, `${m} ${path} token sampah`);
+  }
+  // Token kedaluwarsa dan revoked: 401.
+  const c = await makeUser(env, "hard-c@example.com");
+  env._db.prepare("UPDATE sessions SET expires_at=1 WHERE user_id=(SELECT id FROM users WHERE email=?)")
+    .run("hard-c@example.com");
+  r = await call(env, "GET", "/sync/session", null, c.auth);
+  assert.equal(r.status, 401);
+  const d = await makeUser(env, "hard-d@example.com");
+  r = await call(env, "POST", "/auth/logout", null, d.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/sync/session", null, d.auth);
+  assert.equal(r.status, 401);
+  // Tombstone: DELETE A lalu replay PUT linkId lama ditolak,
+  // linkId baru taut ulang boleh.
+  r = await call(env, "DELETE", "/sync/session", null, a.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-milik-a-12345", payload: pA, expectedVersion: 0 }, a.auth);
+  assert.equal(r.status, 409);
+  assert.equal((await r.json()).error, "sesi sudah dihapus, taut ulang");
+  r = await call(env, "GET", "/sync/session", null, a.auth);
+  assert.equal(r.status, 404);
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-baru-a-123456", payload: pA, expectedVersion: 0 }, a.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/sync/session", null, a.auth);
+  assert.equal((await r.json()).payload, pA);
+});
+
+test("hardening sync: metadata ditukar/versi diubah gagal, blob AAD lama termigrasi", async () => {
+  const env = makeEnv();
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  const a = await makeUser(env, "hard-meta-a@example.com");
+  const b = await makeUser(env, "hard-meta-b@example.com");
+  await call(env, "PUT", "/sync/session",
+    { linkId: "link-meta-a-123456", payload: JSON.stringify({ akun: ["a"] }),
+      expectedVersion: 0 }, a.auth);
+  await call(env, "PUT", "/sync/session",
+    { linkId: "link-meta-b-123456", payload: JSON.stringify({ akun: ["b"] }),
+      expectedVersion: 0 }, b.auth);
+  const rows = env._db.prepare(
+    "SELECT user_id,metadata FROM sync_blobs ORDER BY metadata").all();
+  assert.equal(rows.length, 2);
+  // Tukar metadata antar baris: AAD user+link+versi tidak cocok.
+  env._db.prepare("UPDATE sync_blobs SET metadata=? WHERE user_id=?")
+    .run(rows[1].metadata, rows[0].user_id);
+  env._db.prepare("UPDATE sync_blobs SET metadata=? WHERE user_id=?")
+    .run(rows[0].metadata, rows[1].user_id);
+  let r = await call(env, "GET", "/sync/session", null, a.auth);
+  assert.equal(r.status, 410);
+  r = await call(env, "GET", "/sync/session", null, b.auth);
+  assert.equal(r.status, 410);
+  // Kembalikan, lalu ubah blob_version saja: tetap gagal buka.
+  env._db.prepare("UPDATE sync_blobs SET metadata=? WHERE user_id=?")
+    .run(rows[0].metadata, rows[0].user_id);
+  env._db.prepare("UPDATE sync_blobs SET metadata=? WHERE user_id=?")
+    .run(rows[1].metadata, rows[1].user_id);
+  env._db.prepare("UPDATE sync_blobs SET blob_version=blob_version+1").run();
+  r = await call(env, "GET", "/sync/session", null, a.auth);
+  assert.equal(r.status, 410);
+  env._db.prepare("UPDATE sync_blobs SET blob_version=blob_version-1").run();
+  r = await call(env, "GET", "/sync/session", null, a.auth);
+  assert.equal(r.status, 200);
+
+  // Blob lama AAD user_id saja (metadata tanpa aad): terbaca,
+  // PUT berikutnya termigrasi aad:2 tanpa menghanguskan sesi.
+  const { encryptSyncPayload, parseSyncEncryptionKey } = await import("../src/core.js");
+  const lama = await makeUser(env, "hard-lama@example.com");
+  const lamaId = env._db.prepare("SELECT id FROM users WHERE email=?")
+    .get("hard-lama@example.com").id;
+  const payloadLama = JSON.stringify({ akun: ["sesi-lama"] });
+  const encLama = await encryptSyncPayload(
+    parseSyncEncryptionKey(SYNC_SECRET), lamaId, payloadLama);
+  env._db.prepare(
+    "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?)")
+    .run(lamaId, encLama.ciphertext, JSON.stringify(
+      { v: 2, cipher: "aes-256-gcm", linkId: "link-lama-12345678", nonce: encLama.nonce }),
+      5, 1700000000);
+  r = await call(env, "GET", "/sync/session", null, lama.auth);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).payload, payloadLama);
+  r = await call(env, "PUT", "/sync/session",
+    { linkId: "link-lama-12345678", payload: payloadLama, expectedVersion: 5 }, lama.auth);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 6);
+  const meta = JSON.parse(env._db.prepare(
+    "SELECT metadata FROM sync_blobs WHERE user_id=?").get(lamaId).metadata);
+  assert.equal(meta.aad, 2);
+  r = await call(env, "GET", "/sync/session", null, lama.auth);
+  assert.equal((await r.json()).payload, payloadLama);
+});
+
+test("hardening sync: rate limit PUT sebelum parse + DELETE sync", async () => {
+  const env = makeEnv();
+  env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
+  const u = await makeUser(env, "hard-rate@example.com");
+  for (let i = 0; i < 60; i++) {
+    const r = await call(env, "PUT", "/sync/session",
+      { linkId: "link-rate-12345678", payload: JSON.stringify({ i }) }, u.auth);
+    assert.equal(r.status, 200, `PUT ${i}`);
+  }
+  // Body rusak sesudah limit habis: 429 membuktikan rate limit
+  // dinilai sebelum parse body.
+  let r = await worker.fetch(new Request("https://backend.test/sync/session", {
+    method: "PUT", headers: { "content-type": "application/json", ...u.auth },
+    body: "{bukan json" }), env);
+  assert.equal(r.status, 429);
+  const v = await makeUser(env, "hard-rate2@example.com");
+  for (let i = 0; i < 10; i++) {
+    r = await call(env, "DELETE", "/sync/session", null, v.auth);
+    assert.equal(r.status, 200, `DELETE ${i}`);
+  }
+  r = await call(env, "DELETE", "/sync/session", null, v.auth);
+  assert.equal(r.status, 429);
 });

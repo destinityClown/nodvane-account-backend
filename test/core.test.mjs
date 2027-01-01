@@ -101,7 +101,7 @@ test("sync v2: linkId + payload + secret + enkripsi AAD user", async () => {
   // Klasifikasi: v2 dikenali, legacy v1/rusak = legacy.
   assert.deepEqual(classifySyncMetadata(JSON.stringify(
     { v: 2, cipher: "aes-256-gcm", linkId: "a".repeat(16), nonce: "b".repeat(16) })),
-    { kind: "v2", linkId: "a".repeat(16), nonce: "b".repeat(16) });
+    { kind: "v2", linkId: "a".repeat(16), nonce: "b".repeat(16), aad: 1 });
   assert.equal(classifySyncMetadata(JSON.stringify(
     { version: 1, cipher: "aes-256-gcm", salt: "a".repeat(22),
       nonce: "b".repeat(16), kdf: { name: "argon2id" } })).kind, "legacy");

@@ -1,97 +1,93 @@
+// Sync sesi otomatis v2 (keputusan Limes 1 Jan 2027): multi-akun,
+// tanpa tombol, tanpa passphrase. Per akun Nodvane hanya status
+// Gratis/Premium + satu sesi Muse tertaut (linkId). Server
+// mengenkripsi payload AES-256-GCM (secret SYNC_ENCRYPTION_KEY,
+// AAD user_id) dan hanya menyimpan ciphertext + metadata
+// {v:2,cipher,linkId,nonce}. BUKAN end-to-end: operator pemegang
+// secret + DB teknis bisa membuka isi sesi (THREAT-MODEL.md).
+// Aturan tautan: akun kosong PUT pertama simpan v1; linkId sama
+// update + version naik; linkId beda 409 blob utuh; blob legacy
+// passphrase 409 sampai DELETE eksplisit. Secret hilang/invalid:
 // 503, plaintext tidak pernah disimpan sebagai gantinya.
+// expectedVersion (body) / If-Match (header): penjaga anti-rollback
+// replay. Client baru wajib mengirim versi blob terakhir yang ia
+// lihat (dari GET/PUT sebelumnya; 0 = belum ada blob); mismatch
+// 409 dan blob utuh, payload lama tidak menimpa versi baru.
+// TRANSISI jujur: app 0.8.27 terbit belum mengirimnya, jadi field
+// absen masih diterima mode legacy last-write-wins (tercatat audit
+// legacy-no-version) supaya sync otomatis app lama tidak rusak
+// total. Penegakan penuh berlaku begitu app mengirim expectedVersion;
+// selama transisi replay oleh pemegang token sah app lama masih
+// mungkin (risiko token curian memang di luar penjaga ini).
+function parseExpectedVersion(req, b) {
+  let raw = b?.expectedVersion;
+  const ifMatch = (req.headers.get("if-match") ?? "").trim()
+    .replace(/^W\//, "").replace(/^"|"$/g, "");
+  if (ifMatch) {
+    const n = Number(ifMatch);
+    if (raw !== undefined && Number(raw) !== n) return { error: true };
+    raw = n;
+  }
+  if (raw === undefined || raw === null) return { value: null };
+  if (!Number.isInteger(raw) || raw < 0 || raw > 1e9) return { error: true };
+  return { value: raw };
+}
+
 async function syncPut(req, env, user) {
+  // Rate limit SEBELUM parse body besar: banjir PUT tidak memaksa
+  // server membaca/mengurai payload ~1 MiB berulang kali.
+  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
   const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
   if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
   const payloadErr = validateSyncPayload(b?.payload);
   if (payloadErr) return err(400, payloadErr);
   const payloadBytes = new TextEncoder().encode(b.payload).length;
   if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
-  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
-  const existing = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  if (existing) {
-    const cls = classifySyncMetadata(existing.metadata);
-    if (cls.kind === "legacy") {
-      await audit(env, user.id, "sync_put_conflict", "legacy");
-      return err(409, "sesi lama, taut ulang");
-    }
-    if (cls.linkId !== b.linkId) {
-      await audit(env, user.id, "sync_put_conflict", "link-beda");
-      return err(409, "sesi sudah tertaut");
-    }
-  }
+  const expected = parseExpectedVersion(req, b);
+  if (expected.error) return err(400, "expectedVersion tidak valid");
   const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
-  if (!key) return err(503, "sync belum tersedia");
-  const { ciphertext, nonce } = await encryptSyncPayload(key, user.id, b.payload);
-  const metadata = JSON.stringify(
-    { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce });
-  const at = nowSec();
-  // Upsert kondisional atomik: insert akun kosong, atau update
-  // HANYA bila blob tersimpan v2 dengan linkId sama. Race dua PUT
-  // link beda ke akun kosong: satu menang, kalah tidak menimpa.
-  // Blob legacy tidak pernah tertimpa jalur ini.
-  await env.DB.prepare(
-    "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
-    "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext," +
-    "metadata=excluded.metadata,blob_version=sync_blobs.blob_version+1," +
-    "updated_at=excluded.updated_at " +
-    "WHERE json_extract(sync_blobs.metadata,'$.v')=2 " +
-    "AND json_extract(sync_blobs.metadata,'$.linkId')=?"
-  ).bind(user.id, ciphertext, metadata, 1, at, b.linkId).run();
-  const row = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version,updated_at FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  const stored = row ? classifySyncMetadata(row.metadata) : { kind: "legacy" };
-  if (!row || stored.kind !== "v2" || stored.linkId !== b.linkId) {
-    // Kalah race link beda/legacy: jawab sesuai blob pemenang,
-    // blob itu utuh. (Race link SAMA: tulisan kita tertimpa
-    // update link yang sama = sukses last-write-wins, bukan 409.)
-    const cls = stored;
-    await audit(env, user.id, "sync_put_conflict",
-      cls.kind === "legacy" ? "legacy" : "link-beda");
-    return err(409, cls.kind === "legacy" ? "sesi lama, taut ulang" : "sesi sudah tertaut");
-  }
-  await env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id).run();
-  await audit(env, user.id, "sync_put", `v${row.blob_version} ${payloadBytes}B`);
-  return json({ ok: true, blobVersion: row.blob_version, updatedAt: row.updated_at });
-}
-
-async function syncGet(env, user) {
-  if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
-  const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  if (!blob) {
-    const tomb = await env.DB.prepare(
-      "SELECT deleted_at FROM sync_tombstones WHERE user_id=?").bind(user.id).first();
-    return json({ error: "belum ada sesi tersimpan", exists: false,
-      deletedAt: tomb?.deleted_at ?? null }, 404);
-  }
-  const cls = classifySyncMetadata(blob.metadata);
-  if (cls.kind === "legacy")
-    return err(410, "sesi lama tidak terbaca, taut ulang");
-  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
-  if (!key) return err(503, "sync belum tersedia");
-  let payload;
-  try {
-    payload = await decryptSyncPayload(key, user.id, blob.ciphertext, cls.nonce);
-  } catch {
-    // Secret berganti/rusak atau ciphertext diubah: sesi tersimpan
-    // tidak terbaca, user taut ulang (DELETE lalu PUT). Bukan 500.
-    return err(410, "sesi tersimpan tidak terbaca, taut ulang");
-  }
-  return json({ exists: true, payload, linkId: cls.linkId,
-    blobVersion: blob.blob_version, updatedAt: blob.updated_at });
-}
-
-async function handle(req, env) {
-    const url = new URL(req.url);
-    const path = url.pathname;
-    try {
-      if (req.method === "OPTIONS") return corsPreflight(req);
-      if (path === "/health")
-        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
-      if (req.method === "GET" && path === "/auth/config")
-        return json(authConfig(env), 200, NO_STORE);
-      if (req.method === "POST" && path === "/auth/register") return await register(req, env);
-      if (req.method === "POST" && path === "/auth/login") return await login(req, env);
+  // CAS versi atomik di SQL (blob_version=excluded-1) sekaligus
+  // mengikat AAD user+link+versi tulisan ini. Mode legacy yang
+  // kalah race link sama mencoba lagi dengan versi segar;
+  // mode expectedVersion kalah race = 409, bukan retry diam-diam.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await env.DB.prepare(
+      "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
+      .bind(user.id).first();
+    if (existing) {
+      const cls = classifySyncMetadata(existing.metadata);
+      if (cls.kind === "legacy") {
+        await audit(env, user.id, "sync_put_conflict", "legacy");
+        return err(409, "sesi lama, taut ulang");
+      }
+      if (cls.linkId !== b.linkId) {
+        await audit(env, user.id, "sync_put_conflict", "link-beda");
+        return err(409, "sesi sudah tertaut");
+      }
+    } else {
+      // Tombstone menahan resurrection: linkId yang sudah dihapus
+      // eksplisit tidak hidup lagi lewat replay PUT lama; taut
+      // ulang hanya linkId baru.
+      const tomb = await env.DB.prepare(
+        "SELECT link_id FROM sync_tombstones WHERE user_id=?").bind(user.id).first();
+      if (tomb?.link_id && tomb.link_id === b.linkId) {
+        await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
+        return err(409, "sesi sudah dihapus, taut ulang");
+      }
+    }
+    const currentVersion = existing?.blob_version ?? 0;
+    if (expected.value !== null && expected.value !== currentVersion) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      return json({ error: "versi sesi berubah", blobVersion: currentVersion }, 409);
+    }
+    if (!key) return err(503, "sync belum tersedia");
+    const nextVersion = currentVersion + 1;
+    const { ciphertext, nonce } = await encryptSyncPayload(
+      key, user.id, b.payload, syncAad(user.id, b.linkId, nextVersion));
+    const metadata = JSON.stringify(
+      { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce, aad: 2 });
+    const at = nowSec();
+    await env.DB.prepare(
+      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext," +
+      "metadata=excluded.metadata,blob_version=excluded.blob_version," +

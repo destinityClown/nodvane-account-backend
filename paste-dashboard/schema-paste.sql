@@ -93,9 +93,13 @@ CREATE TABLE IF NOT EXISTS sync_blobs (
 -- Bukti hapus: baris blob hilang dari DB hidup; tombstone ini yang
 -- dijawab endpoint status sesudah DELETE. Cadangan D1 Time Travel
 -- kedaluwarsa sendiri (free 7 hari), dinyatakan ke pengguna.
+-- link_id = tautan yang dihapus: PUT linkId lama sesudah DELETE
+-- ditolak (anti-resurrection replay), taut ulang wajib linkId baru.
+-- Migrasi DB lama: ALTER TABLE sync_tombstones ADD COLUMN link_id TEXT;
 CREATE TABLE IF NOT EXISTS sync_tombstones (
   user_id TEXT PRIMARY KEY,
-  deleted_at INTEGER NOT NULL
+  deleted_at INTEGER NOT NULL,
+  link_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rate_limits (
