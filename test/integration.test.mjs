@@ -716,3 +716,39 @@ test("gerbang tes Rp1: hanya monthly + env tes, block tetap wajib", async () => 
   r = await call(env, "GET", "/premium/status", null, u2.auth);
   assert.equal((await r.json()).premium, false);
 });
+
+test("sync guard: sesi tertaut tidak ditimpa, akun kosong lain bisa, delete membuka lagi", async () => {
+  const env = makeEnv();
+  const meta = { version: 1, cipher: "aes-256-gcm", salt: "a".repeat(22),
+    nonce: "b".repeat(16),
+    kdf: { name: "argon2id", memoryKiB: 65536, iterations: 3, parallelism: 1 } };
+  const blobA = { ciphertext: Buffer.from("enam-akun-muse").toString("base64url"), metadata: meta };
+  const blobB = { ciphertext: Buffer.from("sepuluh-akun-muse").toString("base64url"), metadata: meta };
+  const u1 = await makeUser(env, "syncguard1@example.com");
+  // PUT pertama ke akun kosong: simpan.
+  let r = await call(env, "PUT", "/sync/session", blobA, u1.auth);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).blobVersion, 1);
+  // PUT kedua isi beda: 409 sesi sudah tertaut, blob pertama utuh.
+  r = await call(env, "PUT", "/sync/session", blobB, u1.auth);
+  assert.equal(r.status, 409);
+  assert.equal((await r.json()).error, "sesi sudah tertaut");
+  r = await call(env, "GET", "/sync/session", null, u1.auth);
+  const got = await r.json();
+  assert.equal(got.ciphertext, blobA.ciphertext);
+  assert.equal(got.blobVersion, 1);
+  // Retry isi persis sama: idempoten, bukan konflik.
+  r = await call(env, "PUT", "/sync/session", blobA, u1.auth);
+  assert.equal(r.status, 200);
+  // User lain yang kosong tetap bisa menyimpan set-nya sendiri.
+  const u2 = await makeUser(env, "syncguard2@example.com");
+  r = await call(env, "PUT", "/sync/session", blobB, u2.auth);
+  assert.equal(r.status, 200);
+  // DELETE eksplisit mengosongkan; sesudah itu PUT boleh lagi.
+  r = await call(env, "DELETE", "/sync/session", null, u1.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "PUT", "/sync/session", blobB, u1.auth);
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/sync/session", null, u1.auth);
+  assert.equal((await r.json()).ciphertext, blobB.ciphertext);
+});

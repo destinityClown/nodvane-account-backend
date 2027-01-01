@@ -1,3 +1,14 @@
+          env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+            .bind(nowSec(), userId),
+        ]);
+        await audit(env, userId, "password_reset");
+        return json({ ok: true });
+      }
+      // Refund/chargeback: Lynk resmi hanya mendokumentasikan
+      // payment.received/expired, jadi pencabutan manual owner.
+      if (req.method === "POST" && path === "/admin/premium/revoke") {
+        // Rate limit: 20 token salah/jam per IP mengunci endpoint
+        // untuk IP itu sisa jam; panggilan admin sah maks 60/jam.
         const ip = req.headers.get("cf-connecting-ip") ?? "unknown";
         if ((await rateCount(env, `admin-fail:${ip}`)) >= 20)
           return err(429, "terlalu sering");
@@ -70,13 +81,3 @@
         let orderId = orderMatch[1];
         try { orderId = decodeURIComponent(orderId); } catch {}
         const order = orderId.length <= 128 && await env.DB.prepare(
-          "SELECT * FROM orders WHERE id=? AND user_id=?").bind(orderId, user.id).first();
-        if (!order) return err(404, "order tidak dikenal");
-        const { status, reason } = orderStatusReason(order);
-        let finalReason = reason;
-        if (status === "pending") {
-          const last = await env.DB.prepare(
-            "SELECT result FROM payment_events WHERE order_id=? ORDER BY received_at DESC LIMIT 1")
-            .bind(order.id).first();
-          if (last?.result === "rejected") finalReason = "payment_rejected";
-        }

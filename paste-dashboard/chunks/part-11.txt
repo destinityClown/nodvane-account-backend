@@ -1,3 +1,13 @@
+          "SELECT * FROM orders WHERE id=? AND user_id=?").bind(orderId, user.id).first();
+        if (!order) return err(404, "order tidak dikenal");
+        const { status, reason } = orderStatusReason(order);
+        let finalReason = reason;
+        if (status === "pending") {
+          const last = await env.DB.prepare(
+            "SELECT result FROM payment_events WHERE order_id=? ORDER BY received_at DESC LIMIT 1")
+            .bind(order.id).first();
+          if (last?.result === "rejected") finalReason = "payment_rejected";
+        }
         return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
           status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
           200, NO_STORE);

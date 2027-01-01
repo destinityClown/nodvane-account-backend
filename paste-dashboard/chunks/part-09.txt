@@ -15,19 +15,29 @@ async function syncPut(req, env, user) {
   try { bytes = base64UrlDecode(b.ciphertext); } catch { return err(400, "ciphertext tidak valid"); }
   if (bytes.length === 0 || bytes.length > SYNC_BLOB_MAX_BYTES) return err(413, "blob terlalu besar");
   if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
-  const cur = await env.DB.prepare("SELECT blob_version FROM sync_blobs WHERE user_id=?")
+  // Guard sesi tertaut (syarat Limes 1 Jan 2027): PUT hanya simpan
+  // pertama kali ke akun kosong. Blob yang sudah ada (mis. 6 akun
+  // Muse tersimpan) tidak boleh ditimpa set lokal lain (mis. 10
+  // akun) — tolak 409, user memakai email/akun kosong lain.
+  // Mengosongkan wajib eksplisit lewat DELETE /sync/session;
+  // sesudah delete/tombstone PUT boleh lagi. Insert kondisional
+  // ON CONFLICT DO NOTHING: race dua PUT ke akun kosong hanya satu
+  // menang, yang kalah membaca blob pemenang dan kena 409.
+  const metadata = JSON.stringify(b.metadata);
+  await env.DB.prepare(
+    "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
+    "ON CONFLICT(user_id) DO NOTHING"
+  ).bind(user.id, b.ciphertext, metadata, 1, nowSec()).run();
+  const row = await env.DB.prepare(
+    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
     .bind(user.id).first();
-  const version = (cur?.blob_version ?? 0) + 1;
-  await env.DB.batch([
-    env.DB.prepare(
-      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
-      "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext,metadata=excluded.metadata," +
-      "blob_version=excluded.blob_version,updated_at=excluded.updated_at"
-    ).bind(user.id, b.ciphertext, JSON.stringify(b.metadata), version, nowSec()),
-    env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id),
-  ]);
-  await audit(env, user.id, "sync_put", `v${version} ${bytes.length}B`);
-  return json({ ok: true, blobVersion: version, updatedAt: nowSec() });
+  if (!row || row.ciphertext !== b.ciphertext || row.metadata !== metadata) {
+    await audit(env, user.id, "sync_put_conflict");
+    return err(409, "sesi sudah tertaut");
+  }
+  await env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id).run();
+  await audit(env, user.id, "sync_put", `v${row.blob_version} ${bytes.length}B`);
+  return json({ ok: true, blobVersion: row.blob_version, updatedAt: nowSec() });
 }
 
 async function handle(req, env) {
@@ -74,14 +84,3 @@ async function handle(req, env) {
         await env.DB.batch([
           env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
             .bind(await hashPassword(b.password), userId),
-          env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
-            .bind(nowSec(), userId),
-        ]);
-        await audit(env, userId, "password_reset");
-        return json({ ok: true });
-      }
-      // Refund/chargeback: Lynk resmi hanya mendokumentasikan
-      // payment.received/expired, jadi pencabutan manual owner.
-      if (req.method === "POST" && path === "/admin/premium/revoke") {
-        // Rate limit: 20 token salah/jam per IP mengunci endpoint
-        // untuk IP itu sisa jam; panggilan admin sah maks 60/jam.
