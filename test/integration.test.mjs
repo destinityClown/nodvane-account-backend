@@ -887,3 +887,51 @@ test("sync v2: secret hilang/invalid 503 + config sync, validasi payload/linkId"
       payload: JSON.stringify({ isi: "x".repeat(385 * 1024) }) }, u.auth);
   assert.equal(r.status, 413);
 });
+
+// UUID produk Lynk sebenarnya (dashboard Senshiner 1 Jan 2027):
+// item webhook membawa uuid internal, bukan slug checkout URL.
+const LYNK_UUID = {
+  monthly: "6b361f5354ca4e802c7cef38-2147-9105702200-1798709075149",
+  permanent: "6b361f9fa453caf579e386e8-3044-3035438701-1798709151486",
+};
+test("webhook uuid produk Lynk asli: monthly+permanent applied, uuid salah rejected_block", async () => {
+  const env = makeEnv();
+  env.LYNK_BLOCK_MONTHLY = LYNK_UUID.monthly;
+  env.LYNK_BLOCK_PERMANENT = LYNK_UUID.permanent;
+  env.LYNK_TEST_MIN_AMOUNT_IDR = "1";
+  const send = async (orderId, plan, uuid, amount, msg) => {
+    const payload = { event: "payment.received", message_id: msg,
+      data: { message_data: { refId: `REF-${msg}`,
+          totals: { grandTotal: amount, customerPay: amount },
+          items: [{ uuid, utm_params: { utm_content: orderId } }] } } };
+    const sig = await lynkSignature(amount, `REF-${msg}`, msg, "test-merchant-key");
+    return call(env, "POST", "/webhooks/lynk", payload, { "x-lynk-signature": sig });
+  };
+  // Monthly uuid cocok, nominal tes Rp1.000 payload -> Premium aktif.
+  const u1 = await makeUser(env, "uuid-bulanan@example.com");
+  let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, u1.auth);
+  const { orderId: o1 } = await r.json();
+  r = await send(o1, "monthly", "uuid-salah-total", 1000, "MSG-UUID-SALAH");
+  assert.equal(r.status, 422);
+  r = await call(env, "GET", "/premium/status", null, u1.auth);
+  assert.equal((await r.json()).premium, false);
+  r = await send(o1, "monthly", LYNK_UUID.monthly, 1000, "MSG-UUID-BULANAN");
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/premium/status", null, u1.auth);
+  const st1 = await r.json();
+  assert.equal(st1.premium, true);
+  assert.equal(st1.plan, "monthly");
+  // Permanent uuid cocok -> applied permanen; uuid monthly di order
+  // permanen ditolak (block plan lain tidak diterima).
+  const u2 = await makeUser(env, "uuid-permanen@example.com");
+  r = await call(env, "POST", "/premium/checkout", { plan: "permanent" }, u2.auth);
+  const { orderId: o2 } = await r.json();
+  r = await send(o2, "permanent", LYNK_UUID.monthly, 49000, "MSG-UUID-SILANG");
+  assert.equal(r.status, 422);
+  r = await send(o2, "permanent", LYNK_UUID.permanent, 49000, "MSG-UUID-PERMANEN");
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/premium/status", null, u2.auth);
+  const st2 = await r.json();
+  assert.equal(st2.premium, true);
+  assert.equal(st2.plan, "permanent");
+});

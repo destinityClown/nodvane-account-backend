@@ -27,8 +27,8 @@ GOOGLE_CLIENT_ID = "151352108955-1fav9ge9ci9hkc4uu8m0bec4t3n5ojcj.apps.googleuse
 # 1 Jan 2027, sesudah work kembali Rp9.000; permanen Rp49.000).
 LYNK_CHECKOUT_URL_MONTHLY = "https://lynk.id/senshiner/m1j1xpx1y342/checkout"
 LYNK_CHECKOUT_URL_PERMANENT = "https://lynk.id/senshiner/deoev8eenzx9/checkout"
-LYNK_BLOCK_MONTHLY = "m1j1xpx1y342"
-LYNK_BLOCK_PERMANENT = "deoev8eenzx9"
+LYNK_BLOCK_MONTHLY = "6b361f5354ca4e802c7cef38-2147-9105702200-1798709075149"
+LYNK_BLOCK_PERMANENT = "6b361f9fa453caf579e386e8-3044-3035438701-1798709151486"
 # TES Rp1 SEMENTARA: menurunkan batas minimum nominal webhook
 # HANYA plan monthly selama tes harga terendah. WAJIB DICABUT
 # (hapus baris ini) sesudah tes work, bersamaan harga produk
