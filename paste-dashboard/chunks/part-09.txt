@@ -1,3 +1,20 @@
+    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
+}
+
+async function syncPut(req, env, user) {
+  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
+  const metaErr = validateSyncMetadata(b?.metadata);
+  if (metaErr) return err(400, metaErr);
+  if (typeof b?.ciphertext !== "string") return err(400, "ciphertext wajib");
+  let bytes;
+  try { bytes = base64UrlDecode(b.ciphertext); } catch { return err(400, "ciphertext tidak valid"); }
+  if (bytes.length === 0 || bytes.length > SYNC_BLOB_MAX_BYTES) return err(413, "blob terlalu besar");
+  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
+  const cur = await env.DB.prepare("SELECT blob_version FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  const version = (cur?.blob_version ?? 0) + 1;
+  await env.DB.batch([
+    env.DB.prepare(
       "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
       "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext,metadata=excluded.metadata," +
       "blob_version=excluded.blob_version,updated_at=excluded.updated_at"
@@ -69,17 +86,3 @@ async function handle(req, env) {
         if (!env.ADMIN_TOKEN || !timingSafeEqual(
           req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN)) {
           await rateLimit(env, `admin-fail:${ip}`, Number.MAX_SAFE_INTEGER);
-          return err(401, "ditolak");
-        }
-        if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
-        const b = await bodyJson(req);
-        if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
-          return err(400, "orderId wajib");
-        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
-        if (!order) return err(404, "order tidak dikenal");
-        // Uang masuk tanpa fulfilment (expired dibayar telat) yang
-        // sudah di-refund manual di Lynk: tandai refunded, entitlement
-        // tidak disentuh.
-        if (order.status === "expired" ||
-            (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
-          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")

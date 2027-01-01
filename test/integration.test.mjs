@@ -669,3 +669,50 @@ test("order rejected terlihat pemilik + admin tandai refund expired", async () =
   r = await call(env, "GET", `/premium/orders/${orderId}`, null, auth);
   assert.equal((await r.json()).status, "refunded");
 });
+
+test("gerbang tes Rp1: hanya monthly + env tes, block tetap wajib", async () => {
+  const env = makeEnv();
+  const payAmount = async (orderId, amount, block, msg) => {
+    const payload = { event: "payment.received", message_id: msg,
+      data: { message_data: { refId: `REF-${msg}`,
+        totals: { grandTotal: amount, customerPay: amount },
+        items: [{ uuid: block, utm_params: { utm_content: orderId } }] } } };
+    const sig = await lynkSignature(amount, `REF-${msg}`, msg, "test-merchant-key");
+    return call(env, "POST", "/webhooks/lynk", payload, { "x-lynk-signature": sig });
+  };
+  // Tanpa env tes: nominal Rp1 monthly ditolak, Premium tidak aktif.
+  const u1 = await makeUser(env, "tesrp1@example.com");
+  let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, u1.auth);
+  const { orderId } = await r.json();
+  r = await payAmount(orderId, 1, "block-bulanan", "msg-rp1-tanpa-env");
+  assert.equal(r.status, 422);
+  r = await call(env, "GET", "/premium/status", null, u1.auth);
+  assert.equal((await r.json()).premium, false);
+  // Env tes tidak valid (0 / bukan angka): tetap ditolak.
+  env.LYNK_TEST_MIN_AMOUNT_IDR = "0";
+  r = await payAmount(orderId, 1, "block-bulanan", "msg-rp1-env-nol");
+  assert.equal(r.status, 422);
+  // Dengan env tes = 1: nominal Rp1 monthly diterima + Premium aktif.
+  env.LYNK_TEST_MIN_AMOUNT_IDR = "1";
+  r = await payAmount(orderId, 1, "block-bulanan", "msg-rp1-env-tes");
+  assert.equal(r.status, 200);
+  r = await call(env, "GET", "/premium/status", null, u1.auth);
+  const st = await r.json();
+  assert.equal(st.premium, true);
+  assert.equal(st.plan, "monthly");
+  // Block salah tetap ditolak walau env tes aktif.
+  const u2 = await makeUser(env, "tesrp1block@example.com");
+  r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, u2.auth);
+  const o2 = (await r.json()).orderId;
+  r = await payAmount(o2, 1, "block-salah", "msg-rp1-block-salah");
+  assert.equal(r.status, 422);
+  r = await call(env, "GET", "/premium/status", null, u2.auth);
+  assert.equal((await r.json()).premium, false);
+  // Plan permanen tidak ikut longgar: Rp1 permanen ditolak.
+  r = await call(env, "POST", "/premium/checkout", { plan: "permanent" }, u2.auth);
+  const o3 = (await r.json()).orderId;
+  r = await payAmount(o3, 1, "block-permanen", "msg-rp1-permanen");
+  assert.equal(r.status, 422);
+  r = await call(env, "GET", "/premium/status", null, u2.auth);
+  assert.equal((await r.json()).premium, false);
+});

@@ -1,3 +1,18 @@
+        if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
+        const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?").bind(user.id).first();
+        if (!blob) {
+          const tomb = await env.DB.prepare("SELECT deleted_at FROM sync_tombstones WHERE user_id=?")
+            .bind(user.id).first();
+          return json({ exists: false, deletedAt: tomb?.deleted_at ?? null }, 404);
+        }
+        return json({ exists: true, ciphertext: blob.ciphertext,
+          metadata: JSON.parse(blob.metadata), blobVersion: blob.blob_version,
+          updatedAt: blob.updated_at });
+      }
+      if (req.method === "DELETE" && path === "/sync/session") {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare(
             "INSERT INTO sync_tombstones(user_id,deleted_at) VALUES(?,?) " +
             "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at"
           ).bind(user.id, nowSec()),

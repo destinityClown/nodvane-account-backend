@@ -13,9 +13,21 @@
   // Jumlah: grandTotal bisa memuat fee; customerPay/grandTotal di
   // bawah harga snapshot atau bukan angka wajib ditolak. Block id
   // wajib hadir DAN cocok bila block plan terkonfigurasi.
+  // TES Rp1 SEMENTARA (1 Jan 2027): env LYNK_TEST_MIN_AMOUNT_IDR
+  // menurunkan batas minimum nominal HANYA plan monthly selama tes
+  // pembayaran harga terendah Lynk. Signature, block, dan order
+  // token tetap wajib persis. Tanpa env / nilai tidak valid /
+  // nilai >= harga snapshot: perilaku normal (tolak di bawah
+  // harga snapshot). Plan permanen tidak pernah ikut longgar.
+  // WAJIB dicabut dari wrangler.toml + dashboard sesudah tes work,
+  // bersamaan harga produk bulanan kembali Rp9.000.
+  const testMin = Number(env.LYNK_TEST_MIN_AMOUNT_IDR);
+  const minAmount = order.plan === "monthly" &&
+      Number.isInteger(testMin) && testMin >= 1 && testMin < order.price_idr
+    ? testMin : order.price_idr;
   const expectedBlock = planConfig(env, order.plan).block;
   const amount = Number(p.customerPay ?? p.grandTotal);
-  if (!Number.isFinite(amount) || amount < order.price_idr ||
+  if (!Number.isFinite(amount) || amount < minAmount ||
       (!expectedBlock || String(p.blockId ?? "").trim() !== expectedBlock)) {
     await record("rejected");
     return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
@@ -55,22 +67,7 @@
   }
   await audit(env, order.user_id,
     duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
-    order.plan);
+    // Aktivasi lewat gerbang tes Rp1 ditandai di audit supaya
+    // tidak tertukar pembayaran harga normal.
+    amount < order.price_idr ? `${order.plan} lynk-test-min` : order.plan);
   return reply("applied", json({ ok: true,
-    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
-}
-
-async function syncPut(req, env, user) {
-  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
-  const metaErr = validateSyncMetadata(b?.metadata);
-  if (metaErr) return err(400, metaErr);
-  if (typeof b?.ciphertext !== "string") return err(400, "ciphertext wajib");
-  let bytes;
-  try { bytes = base64UrlDecode(b.ciphertext); } catch { return err(400, "ciphertext tidak valid"); }
-  if (bytes.length === 0 || bytes.length > SYNC_BLOB_MAX_BYTES) return err(413, "blob terlalu besar");
-  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
-  const cur = await env.DB.prepare("SELECT blob_version FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  const version = (cur?.blob_version ?? 0) + 1;
-  await env.DB.batch([
-    env.DB.prepare(

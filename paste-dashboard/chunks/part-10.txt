@@ -1,3 +1,17 @@
+          return err(401, "ditolak");
+        }
+        if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
+        const b = await bodyJson(req);
+        if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
+          return err(400, "orderId wajib");
+        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
+        if (!order) return err(404, "order tidak dikenal");
+        // Uang masuk tanpa fulfilment (expired dibayar telat) yang
+        // sudah di-refund manual di Lynk: tandai refunded, entitlement
+        // tidak disentuh.
+        if (order.status === "expired" ||
+            (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
+          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
             .bind(order.id).run();
           await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
           return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
@@ -66,18 +80,3 @@
       }
       if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
       if (req.method === "GET" && path === "/sync/session") {
-        if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
-        const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?").bind(user.id).first();
-        if (!blob) {
-          const tomb = await env.DB.prepare("SELECT deleted_at FROM sync_tombstones WHERE user_id=?")
-            .bind(user.id).first();
-          return json({ exists: false, deletedAt: tomb?.deleted_at ?? null }, 404);
-        }
-        return json({ exists: true, ciphertext: blob.ciphertext,
-          metadata: JSON.parse(blob.metadata), blobVersion: blob.blob_version,
-          updatedAt: blob.updated_at });
-      }
-      if (req.method === "DELETE" && path === "/sync/session") {
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
-          env.DB.prepare(
