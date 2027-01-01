@@ -229,7 +229,20 @@ export function parseLynkWebhook(body) {
       md.grand_total ?? root.grandTotal ?? root.grand_total ??
       data.total ?? md.total ?? null,
     customerPay: totals.customerPay ?? totals.customer_pay ?? null,
+    // Block produk: checkout URL memakai slug block_id (mis.
+    // m1j1xpx1y342), sedangkan item webhook membawa uuid internal
+    // yang bisa berbeda. Kumpulkan semua kandidat identitas block
+    // dari item bertoken; handler wajib menemukan slug/uuid yang
+    // dikonfigurasi persis di salah satu field ini — block lain
+    // tetap ditolak, tidak ada penerimaan block apa pun.
     blockId: first.uuid ?? first.block_id ?? first.blockId ?? null,
+    blockIds: [...new Set([
+      first.uuid, first.block_id, first.blockId, first.slug,
+      first.block_slug, first.id, first.product_id, first.productId,
+      asObject(first.block).id, asObject(first.block).slug,
+      asObject(first.block).uuid,
+    ].filter((v) => v != null && String(v).trim() !== "")
+      .map((v) => String(v).trim()))],
     orderToken: utm.utm_content ?? utm.content ?? null,
   };
 }

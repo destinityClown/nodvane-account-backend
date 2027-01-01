@@ -35,7 +35,20 @@ function parseLynkWebhook(body) {
       md.grand_total ?? root.grandTotal ?? root.grand_total ??
       data.total ?? md.total ?? null,
     customerPay: totals.customerPay ?? totals.customer_pay ?? null,
+    // Block produk: checkout URL memakai slug block_id (mis.
+    // m1j1xpx1y342), sedangkan item webhook membawa uuid internal
+    // yang bisa berbeda. Kumpulkan semua kandidat identitas block
+    // dari item bertoken; handler wajib menemukan slug/uuid yang
+    // dikonfigurasi persis di salah satu field ini — block lain
+    // tetap ditolak, tidak ada penerimaan block apa pun.
     blockId: first.uuid ?? first.block_id ?? first.blockId ?? null,
+    blockIds: [...new Set([
+      first.uuid, first.block_id, first.blockId, first.slug,
+      first.block_slug, first.id, first.product_id, first.productId,
+      asObject(first.block).id, asObject(first.block).slug,
+      asObject(first.block).uuid,
+    ].filter((v) => v != null && String(v).trim() !== "")
+      .map((v) => String(v).trim()))],
     orderToken: utm.utm_content ?? utm.content ?? null,
   };
 }
@@ -86,21 +99,3 @@ function validateSyncPayload(payload) {
 // 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
 // tidak pernah menyimpan plaintext sebagai gantinya.
 function parseSyncEncryptionKey(value) {
-  if (typeof value !== "string") return null;
-  const t = value.trim();
-  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(t) || t.length % 4 === 1) return null;
-  try {
-    const bytes = base64UrlDecode(t);
-    return bytes.length === 32 ? bytes : null;
-  } catch { return null; }
-}
-async function syncCryptoKey(keyBytes, usage) {
-  return crypto.subtle.importKey("raw", keyBytes,
-    { name: "AES-GCM" }, false, [usage]);
-}
-// AAD = user_id: ciphertext blob user lain tidak bisa dipindah
-// ke baris user ini lalu dibuka server.
-async function encryptSyncPayload(keyBytes, userId, payload) {
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const key = await syncCryptoKey(keyBytes, "encrypt");
-  const ct = await crypto.subtle.encrypt(

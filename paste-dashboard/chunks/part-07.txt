@@ -1,3 +1,16 @@
+    "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+    "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+  if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
+      pending.price_idr === plan.priceIdr) {
+    const url = new URL(base);
+    url.searchParams.set("utm_source", "nodvane");
+    url.searchParams.set("utm_content", pending.id);
+    return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
+      checkoutUrl: url.toString(), reused: true });
+  }
+  if (pending) await env.DB.prepare(
+    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+    .bind(pending.id).run();
   if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
   const orderId = randomToken(18);
   try {
@@ -85,16 +98,3 @@ async function lynkWebhook(req, env) {
       blockId: p.blockId != null, orderToken: p.orderToken != null,
       customerPay: p.customerPay == null ? null : typeof p.customerPay,
     },
-    signaturePresent: !!given, signatureLength: given.length,
-    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
-    timestampPresent: !!timestamp,
-    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
-    shape: payloadShape(body).slice(0, 1200),
-  };
-  const reply = async (outcome, response) => {
-    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
-    return response;
-  };
-  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
-  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
-  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given && !givenV2))

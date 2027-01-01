@@ -1,3 +1,28 @@
+// 503, plaintext tidak pernah disimpan sebagai gantinya.
+async function syncPut(req, env, user) {
+  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
+  if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
+  const payloadErr = validateSyncPayload(b?.payload);
+  if (payloadErr) return err(400, payloadErr);
+  const payloadBytes = new TextEncoder().encode(b.payload).length;
+  if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
+  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
+  const existing = await env.DB.prepare(
+    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  if (existing) {
+    const cls = classifySyncMetadata(existing.metadata);
+    if (cls.kind === "legacy") {
+      await audit(env, user.id, "sync_put_conflict", "legacy");
+      return err(409, "sesi lama, taut ulang");
+    }
+    if (cls.linkId !== b.linkId) {
+      await audit(env, user.id, "sync_put_conflict", "link-beda");
+      return err(409, "sesi sudah tertaut");
+    }
+  }
+  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
+  if (!key) return err(503, "sync belum tersedia");
   const { ciphertext, nonce } = await encryptSyncPayload(key, user.id, b.payload);
   const metadata = JSON.stringify(
     { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce });
@@ -70,23 +95,3 @@ async function handle(req, env) {
         return json(authConfig(env), 200, NO_STORE);
       if (req.method === "POST" && path === "/auth/register") return await register(req, env);
       if (req.method === "POST" && path === "/auth/login") return await login(req, env);
-      if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
-      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
-        return req.method === "GET" ? json({ ok: true, test: true }) : await lynkWebhook(req, env);
-      if (req.method === "POST" && path === "/auth/verify-email") {
-        const b = await bodyJson(req);
-        const userId = await consumeEmailToken(env, b?.token, "verify");
-        if (!userId) return err(400, "token tidak valid");
-        await env.DB.prepare("UPDATE users SET email_verified_at=? WHERE id=?")
-          .bind(nowSec(), userId).run();
-        return json({ ok: true });
-      }
-      if (req.method === "POST" && path === "/auth/request-reset") {
-        const b = await bodyJson(req);
-        const email = normalizeEmail(b?.email);
-        const user = email && await env.DB.prepare(
-          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-        if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
-          return err(501, "email belum dikonfigurasi");
-        let sent = null;
-        if (user && await rateLimit(env, `reset:${email}`, 5)) sent = await issueEmailToken(env, user, "reset");

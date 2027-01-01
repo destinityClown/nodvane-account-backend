@@ -66,7 +66,7 @@ test("parse webhook: utm_content order token", () => {
       items: [{ block_id: "B1", utm_params: { utm_source: "nodvane", utm_content: "ORD1" } }] },
   });
   assert.deepEqual(p, { event: "payment.received", messageId: "M1", messageTitle: null,
-    refId: "R1", grandTotal: 9000, customerPay: null, blockId: "B1", orderToken: "ORD1" });
+    refId: "R1", grandTotal: 9000, customerPay: null, blockId: "B1", blockIds: ["B1"], orderToken: "ORD1" });
 });
 test("sync v2: linkId + payload + secret + enkripsi AAD user", async () => {
   assert.ok(validSyncLinkId("a".repeat(16)));
@@ -116,7 +116,7 @@ test("parse webhook: JSON-string bersarang + varian field", () => {
       items: JSON.stringify([{ uuid: "B2", utm_params: "utm_content=ORD2" }]) }),
   });
   assert.deepEqual(p, { event: "payment.received", messageId: "M2", messageTitle: null,
-    refId: "R2", grandTotal: 49000, customerPay: null, blockId: "B2", orderToken: "ORD2" });
+    refId: "R2", grandTotal: 49000, customerPay: null, blockId: "B2", blockIds: ["B2"], orderToken: "ORD2" });
 });
 test("payloadShape: bentuk saja, nilai tidak bocor", () => {
   const shape = payloadShape({ event: "payment.received",

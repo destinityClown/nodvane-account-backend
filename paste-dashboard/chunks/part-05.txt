@@ -1,3 +1,16 @@
+async function sendEmailToken(env, email, purpose, token) {
+  if (env.ALLOW_DEV_TOKENS === "1") return { devToken: token };
+  if (!env.MAIL_FROM || (!env.RESEND_API_KEY && !env.BREVO_API_KEY)) return null;
+  const subject = purpose === "verify" ? "Verifikasi email Nodvane" : "Reset password Nodvane";
+  const text = `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.`;
+  try {
+    if (env.BREVO_API_KEY) {
+      const sender = parseMailFrom(env.MAIL_FROM);
+      if (!sender) return { failed: true };
+      const res = await fetchWithTimeout(env, "https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json",
+          accept: "application/json" },
         body: JSON.stringify({ sender, to: [{ email }], subject, textContent: text }),
       });
       return res.ok ? {} : { failed: true };
@@ -82,18 +95,3 @@ async function login(req, env) {
   if (!user?.password_hash || !(await verifyPassword(b.password, user.password_hash)))
     return err(401, "email atau password salah");
   if (!user.email_verified_at) return err(403, "email belum diverifikasi");
-  const token = await createSession(env, user.id);
-  await audit(env, user.id, "login_email");
-  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
-}
-
-// Verifikasi ID token Google RS256 terhadap JWKS Google. aud wajib
-// GOOGLE_CLIENT_ID owner; tanpa itu endpoint tertutup.
-let jwksCache = { at: 0, keys: [] };
-async function googleLogin(req, env) {
-  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
-  const b = await bodyJson(req);
-  if (typeof b?.idToken !== "string" || b.idToken.length > 8192)
-    return err(400, "token tidak valid");
-  const parts = b.idToken.split(".");
-  if (parts.length !== 3) return err(400, "token tidak valid");

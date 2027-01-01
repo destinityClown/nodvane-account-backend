@@ -1,3 +1,18 @@
+  const token = await createSession(env, user.id);
+  await audit(env, user.id, "login_email");
+  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+}
+
+// Verifikasi ID token Google RS256 terhadap JWKS Google. aud wajib
+// GOOGLE_CLIENT_ID owner; tanpa itu endpoint tertutup.
+let jwksCache = { at: 0, keys: [] };
+async function googleLogin(req, env) {
+  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
+  const b = await bodyJson(req);
+  if (typeof b?.idToken !== "string" || b.idToken.length > 8192)
+    return err(400, "token tidak valid");
+  const parts = b.idToken.split(".");
+  if (parts.length !== 3) return err(400, "token tidak valid");
   const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
   let header, payload;
   try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return err(400, "token tidak valid"); }
@@ -83,16 +98,3 @@ async function checkout(req, env, user) {
   // bukan order kedua yang bisa ikut terbayar (dobel bayar).
   // Pending kedaluwarsa/harga snapshot beda ditutup, order baru.
   const pending = await env.DB.prepare(
-    "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
-    "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
-  if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
-      pending.price_idr === plan.priceIdr) {
-    const url = new URL(base);
-    url.searchParams.set("utm_source", "nodvane");
-    url.searchParams.set("utm_content", pending.id);
-    return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
-      checkoutUrl: url.toString(), reused: true });
-  }
-  if (pending) await env.DB.prepare(
-    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-    .bind(pending.id).run();

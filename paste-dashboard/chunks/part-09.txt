@@ -1,11 +1,32 @@
+  // wajib hadir DAN cocok bila block plan terkonfigurasi.
+  // TES Rp1 SEMENTARA (1 Jan 2027): env LYNK_TEST_MIN_AMOUNT_IDR
+  // menurunkan batas minimum nominal HANYA plan monthly selama tes
+  // pembayaran harga terendah Lynk. Signature, block, dan order
+  // token tetap wajib persis. Tanpa env / nilai tidak valid /
+  // nilai >= harga snapshot: perilaku normal (tolak di bawah
+  // harga snapshot). Plan permanen tidak pernah ikut longgar.
+  // WAJIB dicabut dari wrangler.toml + dashboard sesudah tes work,
+  // bersamaan harga produk bulanan kembali Rp9.000.
+  const testMin = Number(env.LYNK_TEST_MIN_AMOUNT_IDR);
+  const minAmount = order.plan === "monthly" &&
       Number.isInteger(testMin) && testMin >= 1 && testMin < order.price_idr
     ? testMin : order.price_idr;
   const expectedBlock = planConfig(env, order.plan).block;
+  // Satuan nominal Lynk = rupiah utuh (dokumentasi Open API:
+  // "amount is always in whole rupiah", contoh 350000). Payload
+  // nyata 1 Jan 2027 customerPay=1000 untuk pembayaran tes =
+  // Rp1.000 terbayar, bukan milli-rupiah; tidak ada normalisasi
+  // bagi 1000. Di bawah harga snapshot tetap ditolak normal.
   const amount = Number(p.customerPay ?? p.grandTotal);
-  if (!Number.isFinite(amount) || amount < minAmount ||
-      (!expectedBlock || String(p.blockId ?? "").trim() !== expectedBlock)) {
+  if (!Number.isFinite(amount) || amount < minAmount) {
     await record("rejected");
-    return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
+    return reply("rejected_amount", err(422, "jumlah tidak cocok"));
+  }
+  const blockCandidates = Array.isArray(p.blockIds) && p.blockIds.length
+    ? p.blockIds : [String(p.blockId ?? "").trim()].filter(Boolean);
+  if (!expectedBlock || !blockCandidates.includes(expectedBlock)) {
+    await record("rejected");
+    return reply("rejected_block", err(422, "produk tidak cocok"));
   }
   const paidAt = nowSec();
   const duplicateEntitlement = (await entitlement(env, order.user_id))?.plan === "permanent";
@@ -59,28 +80,3 @@
 // Aturan tautan: akun kosong PUT pertama simpan v1; linkId sama
 // update + version naik; linkId beda 409 blob utuh; blob legacy
 // passphrase 409 sampai DELETE eksplisit. Secret hilang/invalid:
-// 503, plaintext tidak pernah disimpan sebagai gantinya.
-async function syncPut(req, env, user) {
-  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
-  if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
-  const payloadErr = validateSyncPayload(b?.payload);
-  if (payloadErr) return err(400, payloadErr);
-  const payloadBytes = new TextEncoder().encode(b.payload).length;
-  if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
-  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
-  const existing = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  if (existing) {
-    const cls = classifySyncMetadata(existing.metadata);
-    if (cls.kind === "legacy") {
-      await audit(env, user.id, "sync_put_conflict", "legacy");
-      return err(409, "sesi lama, taut ulang");
-    }
-    if (cls.linkId !== b.linkId) {
-      await audit(env, user.id, "sync_put_conflict", "link-beda");
-      return err(409, "sesi sudah tertaut");
-    }
-  }
-  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
-  if (!key) return err(503, "sync belum tersedia");

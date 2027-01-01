@@ -563,11 +563,21 @@ async function lynkWebhook(req, env) {
       Number.isInteger(testMin) && testMin >= 1 && testMin < order.price_idr
     ? testMin : order.price_idr;
   const expectedBlock = planConfig(env, order.plan).block;
+  // Satuan nominal Lynk = rupiah utuh (dokumentasi Open API:
+  // "amount is always in whole rupiah", contoh 350000). Payload
+  // nyata 1 Jan 2027 customerPay=1000 untuk pembayaran tes =
+  // Rp1.000 terbayar, bukan milli-rupiah; tidak ada normalisasi
+  // bagi 1000. Di bawah harga snapshot tetap ditolak normal.
   const amount = Number(p.customerPay ?? p.grandTotal);
-  if (!Number.isFinite(amount) || amount < minAmount ||
-      (!expectedBlock || String(p.blockId ?? "").trim() !== expectedBlock)) {
+  if (!Number.isFinite(amount) || amount < minAmount) {
     await record("rejected");
-    return reply("rejected_amount", err(422, "jumlah/produk tidak cocok"));
+    return reply("rejected_amount", err(422, "jumlah tidak cocok"));
+  }
+  const blockCandidates = Array.isArray(p.blockIds) && p.blockIds.length
+    ? p.blockIds : [String(p.blockId ?? "").trim()].filter(Boolean);
+  if (!expectedBlock || !blockCandidates.includes(expectedBlock)) {
+    await record("rejected");
+    return reply("rejected_block", err(422, "produk tidak cocok"));
   }
   const paidAt = nowSec();
   const duplicateEntitlement = (await entitlement(env, order.user_id))?.plan === "permanent";

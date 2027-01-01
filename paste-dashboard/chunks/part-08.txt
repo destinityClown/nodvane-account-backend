@@ -1,3 +1,16 @@
+    signaturePresent: !!given, signatureLength: given.length,
+    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
+    timestampPresent: !!timestamp,
+    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
+    shape: payloadShape(body).slice(0, 1200),
+  };
+  const reply = async (outcome, response) => {
+    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
+    return response;
+  };
+  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
+  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
+  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given && !givenV2))
     return reply("test", json({ ok: true, test: true }));
   if (!env.LYNK_MERCHANT_KEY)
     return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
@@ -63,14 +76,3 @@
   if (!owner) { await record("rejected"); return reply("rejected_user_deleted", err(422, "akun tidak aktif")); }
   // Jumlah: grandTotal bisa memuat fee; customerPay/grandTotal di
   // bawah harga snapshot atau bukan angka wajib ditolak. Block id
-  // wajib hadir DAN cocok bila block plan terkonfigurasi.
-  // TES Rp1 SEMENTARA (1 Jan 2027): env LYNK_TEST_MIN_AMOUNT_IDR
-  // menurunkan batas minimum nominal HANYA plan monthly selama tes
-  // pembayaran harga terendah Lynk. Signature, block, dan order
-  // token tetap wajib persis. Tanpa env / nilai tidak valid /
-  // nilai >= harga snapshot: perilaku normal (tolak di bawah
-  // harga snapshot). Plan permanen tidak pernah ikut longgar.
-  // WAJIB dicabut dari wrangler.toml + dashboard sesudah tes work,
-  // bersamaan harga produk bulanan kembali Rp9.000.
-  const testMin = Number(env.LYNK_TEST_MIN_AMOUNT_IDR);
-  const minAmount = order.plan === "monthly" &&

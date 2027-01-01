@@ -1,3 +1,21 @@
+  if (typeof value !== "string") return null;
+  const t = value.trim();
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(t) || t.length % 4 === 1) return null;
+  try {
+    const bytes = base64UrlDecode(t);
+    return bytes.length === 32 ? bytes : null;
+  } catch { return null; }
+}
+async function syncCryptoKey(keyBytes, usage) {
+  return crypto.subtle.importKey("raw", keyBytes,
+    { name: "AES-GCM" }, false, [usage]);
+}
+// AAD = user_id: ciphertext blob user lain tidak bisa dipindah
+// ke baris user ini lalu dibuka server.
+async function encryptSyncPayload(keyBytes, userId, payload) {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const key = await syncCryptoKey(keyBytes, "encrypt");
+  const ct = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv: nonce, additionalData: enc.encode(String(userId)) },
     key, enc.encode(payload));
   return { ciphertext: base64UrlEncode(new Uint8Array(ct)),
@@ -88,14 +106,3 @@ function planConfig(env, planId) {
   const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
   const block = typeof rawBlock === "string" ? rawBlock.trim() : "";
   let valid = Boolean(env.LYNK_MERCHANT_KEY && url && block);
-  try { valid = valid && new URL(url).protocol === "https:"; } catch { valid = false; }
-  const otherUrl = String(planId === "monthly" ? env.LYNK_CHECKOUT_URL_PERMANENT ?? "" : env.LYNK_CHECKOUT_URL_MONTHLY ?? "").trim();
-  const otherBlock = String(planId === "monthly" ? env.LYNK_BLOCK_PERMANENT ?? "" : env.LYNK_BLOCK_MONTHLY ?? "").trim();
-  if ((url && url === otherUrl) || (block && block === otherBlock)) valid = false;
-  return { ready: valid, url, block };
-}
-function authConfig(env) {
-  // Per plan: satu plan siap tidak menunggu plan lain. googleClientId
-  // publik (bukan secret) supaya aplikasi bisa memulai login Google;
-  // null bila belum dikonfigurasi owner.
-  const checkoutMonthly = planConfig(env, "monthly").ready;

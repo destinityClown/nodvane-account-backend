@@ -421,13 +421,17 @@ test("webhook fail-closed: blockId hilang/salah + rejected bisa diproses ulang s
   // blockId salah -> ditolak (message sama, bukan duplicate permanen).
   r = await send([{ uuid: "block-lain", utm_params: { utm_content: orderId } }]);
   assert.equal(r.status, 422);
-  // Jumlah di bawah harga -> ditolak.
+  // Jumlah di bawah harga (rupiah utuh: 1000 = Rp1.000) -> ditolak.
   r = await send([{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }], 1000);
+  assert.equal(r.status, 422);
+  r = await send([{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }], 100);
   assert.equal(r.status, 422);
   let st = await (await call(env, "GET", "/premium/status", null, auth)).json();
   assert.equal(st.premium, false);
-  // Delivery ulang yang benar dengan message_id sama -> aktif sekali.
-  r = await send([{ uuid: "block-bulanan", utm_params: { utm_content: orderId } }]);
+  // Delivery ulang yang benar: uuid internal item berbeda, slug
+  // block terkonfigurasi hadir di field block_id -> aktif sekali.
+  r = await send([{ uuid: "uuid-internal-lain", block_id: "block-bulanan",
+    utm_params: { utm_content: orderId } }]);
   assert.equal(r.status, 200);
   st = await (await call(env, "GET", "/premium/status", null, auth)).json();
   assert.equal(st.premium, true);

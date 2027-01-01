@@ -1,3 +1,22 @@
+        await env.DB.prepare(
+          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
+          "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
+          "premium_until=excluded.premium_until,revoked_at=excluded.revoked_at," +
+          "revoke_reason=excluded.revoke_reason,updated_at=excluded.updated_at"
+        ).bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
+          next ? null : nowSec(), next ? null : reason, nowSec()).run();
+        if (!alreadyRefunded) await audit(env, order.user_id, "premium_revoked", order.id);
+        return json({ ok: true, alreadyRefunded,
+          ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
+      }
+
+      const user = await requireUser(req, env);
+      if (!user) return err(401, "belum masuk");
+      if (req.method === "GET" && path === "/me")
+        return json(mePayload(user, await entitlement(env, user.id)));
+      if (req.method === "POST" && path === "/auth/logout") {
+        const token = (req.headers.get("authorization") ?? "").slice(7);
+        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
           .bind(nowSec(), await sha256Hex(token)).run();
         return json({ ok: true });
       }
