@@ -1774,6 +1774,26 @@ async function claimBlocked(env, claimInbox, userId) {
     .bind(claimInbox, userId).first();
   return Boolean(row);
 }
+// Klaim accountId pemilik lama (0.8.59): klaim di HP bisa
+// accountId lama tanpa email penuh tersimpan (era klaim
+// accountId saja). Dinilai persis klaim email: pemilik hidup
+// dengan save berisi memblokir atomik; pemilik sudah tidak
+// ada (database dihapus), save kosong, atau sudah unlink =
+// klaim dilepas, Gmail pertama apa pun menerima basis lokal.
+// Bind: claimAccountId, userId.
+const CLAIM_ID_BLOCK_SQL =
+  "EXISTS(SELECT 1 FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
+  "WHERE u.id=? AND u.id<>? AND u.deleted_at IS NULL " +
+  "AND COALESCE(sb.empty,0)=0 AND NOT (CASE WHEN json_valid(sb.metadata) " +
+  "THEN COALESCE(json_extract(sb.metadata,'$.aad')=3 AND " +
+  "json_extract(sb.metadata,'$.empty')=1,0) ELSE 0 END))";
+async function claimIdBlocked(env, claimAccountId, userId) {
+  if (!claimAccountId) return false;
+  const row = await env.DB.prepare(
+    `SELECT 1 AS x WHERE ${CLAIM_ID_BLOCK_SQL}`)
+    .bind(claimAccountId, userId).first();
+  return Boolean(row);
+}
 // Provenance fingerprint: identitas sesi yang masih tersimpan
 // berisi milik akun lain memblokir PUT ini walau stamp dicopot
 // dan klaim tidak dideklarasikan (laundering). Bind: hash...,
@@ -1828,6 +1848,14 @@ async function syncPut(req, env, user) {
       return err(400, "claimOwnerEmail tidak valid");
     if (claimOwner === user.email) claimOwner = null;
   }
+  let claimOwnerId = null;
+  if (b?.claimOwnerAccountId !== undefined &&
+      b.claimOwnerAccountId !== null) {
+    const raw = String(b.claimOwnerAccountId).trim();
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(raw) || raw.includes("@"))
+      return err(400, "claimOwnerAccountId tidak valid");
+    if (raw !== user.id) claimOwnerId = raw;
+  }
   const intentToken = typeof b?.emptyIntentToken === "string" &&
     b.emptyIntentToken.length >= 16 && b.emptyIntentToken.length <= 128
     ? b.emptyIntentToken : null;
@@ -1862,13 +1890,17 @@ async function syncPut(req, env, user) {
     const ownInbox = normalizeEmailForRateLimit(user.email) ?? user.email;
     if (claimInbox === ownInbox) claimInbox = null;
   }
-  if (claimInbox) {
+  const claimId = claimOwnerId && !counts.empty ? claimOwnerId : null;
+  if (claimInbox || claimId) {
     if (!(await rateLimits(env, [
       [`sync-claim:${user.id}`, 10],
-      [`sync-claim-target:${claimInbox}`, 30],
+      ...(claimInbox
+        ? [[`sync-claim-target:${claimInbox}`, 30]] : []),
+      ...(claimId ? [[`sync-claim-target-id:${claimId}`, 30]] : []),
       [`sync-claim-ip:${clientIp(req)}`, 30]])))
       return err(429, "terlalu sering");
-    if (await claimBlocked(env, claimInbox, user.id)) {
+    if (await claimBlocked(env, claimInbox, user.id) ||
+        await claimIdBlocked(env, claimId, user.id)) {
       await audit(env, user.id, "sync_put_conflict", "klaim-pemilik-lain");
       return syncVersionConflict(generation);
     }
@@ -1901,9 +1933,11 @@ async function syncPut(req, env, user) {
   // epoch kini (in-flight reset kalah), klaim alias, fingerprint.
   const writeGuardSql =
     ` AND ${SESSION_GUARD_SQL} AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})` +
+    ` AND (? IS NULL OR NOT ${CLAIM_ID_BLOCK_SQL})` +
     fingerprintBlockSql(fpHashes.length);
   const writeGuardBinds = [...sessionGuardBinds(user),
     claimInbox, claimInbox, user.id,
+    claimId, claimId, user.id,
     ...(fpHashes.length ? [...fpHashes, user.id] : [])];
   // Registrasi fingerprint hanya bila blob tulisan INI yang
   // mendarat (ciphertext unik per PUT): kalah race tidak
@@ -1939,7 +1973,8 @@ async function syncPut(req, env, user) {
     }
     await audit(env, user.id, "sync_put",
       `v${nextVersion} ${payloadBytes}B` +
-      (counts.empty ? " kosong" : "") + (claimInbox ? " klaim" : ""));
+      (counts.empty ? " kosong" : "") +
+      ((claimInbox || claimId) ? " klaim" : ""));
     return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
       versionGuard: true });
   };

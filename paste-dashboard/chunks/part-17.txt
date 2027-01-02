@@ -94,9 +94,9 @@ async function claimBlocked(env, claimInbox, userId) {
     .bind(claimInbox, userId).first();
   return Boolean(row);
 }
-// Provenance fingerprint: identitas sesi yang masih tersimpan
-// berisi milik akun lain memblokir PUT ini walau stamp dicopot
-// dan klaim tidak dideklarasikan (laundering). Bind: hash...,
-// userId. Fingerprint basi milik akun yang save-nya sudah
-// kosong/terhapus tidak memblokir (pewarisan sesudah unlink).
-const fingerprintBlockSql = (n) => n === 0 ? "" :
+// Klaim accountId pemilik lama (0.8.59): klaim di HP bisa
+// accountId lama tanpa email penuh tersimpan (era klaim
+// accountId saja). Dinilai persis klaim email: pemilik hidup
+// dengan save berisi memblokir atomik; pemilik sudah tidak
+// ada (database dihapus), save kosong, atau sudah unlink =
+// klaim dilepas, Gmail pertama apa pun menerima basis lokal.

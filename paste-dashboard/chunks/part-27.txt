@@ -1,3 +1,31 @@
+        return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
+          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null }
+          );
+      }
+      if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
+      if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
+      if (req.method === "DELETE" && path === "/sync/session")
+        return await syncDelete(req, env, user);
+      if (req.method === "POST" && path === "/sync/session/empty-intent")
+        return await syncEmptyIntent(req, env, user);
+      if (req.method === "DELETE" && path === "/account") {
+        if (!(await rateLimit(env, `account-delete:${user.id}`, 5)))
+          return err(429, "terlalu sering");
+        const b = await bodyJson(req).catch(() => null);
+        if (!(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) return reauthErr();
+        // Tiap pernyataan terikat sesi+epoch: reset yang
+        // mendarat di tengah request menghapus akun ini tidak
+        // boleh diselesaikan sesi yang sudah dicabut. Sesi
+        // dihapus terakhir, hanya bila akun benar terhapus di
+        // batch ini (sesi login baru sesudah reset selamat).
+        const guardedDelete = (table) => env.DB.prepare(
+          `DELETE FROM ${table} WHERE user_id=? AND ${SESSION_GUARD_SQL}`)
+          .bind(user.id, ...sessionGuardBinds(user));
+        const results = await env.DB.batch([
+          guardedDelete("sync_blobs"),
+          guardedDelete("sync_state"),
+          guardedDelete("sync_link_history"),
+          guardedDelete("sync_empty_intents"),
           guardedDelete("sync_fingerprints"),
           guardedDelete("sync_tombstones"),
           guardedDelete("email_tokens"),

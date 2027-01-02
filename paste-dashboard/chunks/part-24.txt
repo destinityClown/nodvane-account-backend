@@ -1,3 +1,36 @@
+      `SELECT 1 FROM sync_blobs WHERE user_id=?) AND ${SESSION_GUARD_SQL}`)
+      .bind(at, user.id, expected.value, user.id,
+        ...sessionGuardBinds(user)),
+    env.DB.prepare(
+      "DELETE FROM sync_empty_intents WHERE user_id=? AND EXISTS(" +
+      "SELECT 1 FROM sync_state WHERE user_id=? AND generation=?)")
+      .bind(user.id, user.id, expected.value + 1),
+    // Fingerprint provenance ikut bersih sesudah DELETE sah:
+    // pewarisan basis ke akun lain tidak terblokir basi.
+    env.DB.prepare(
+      "DELETE FROM sync_fingerprints WHERE user_id=? AND EXISTS(" +
+      "SELECT 1 FROM sync_state WHERE user_id=? AND generation=?)")
+      .bind(user.id, user.id, expected.value + 1),
+  ]);
+  if (changesOf(results?.[2]) !== 1) {
+    const now = await ensureSyncState(env, user.id);
+    await audit(env, user.id, "sync_delete_conflict", "cas-race");
+    return syncVersionConflict(now?.generation ?? generation);
+  }
+  await audit(env, user.id, "sync_deleted");
+  return json({ ok: true, deletedAt: at, blobVersion: expected.value + 1,
+    backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
+}
+
+// Refund/chargeback manual owner (Lynk resmi hanya
+// payment.received/expired). Entitlement dihitung ulang dari
+// order paid tersisa dengan CAS version: dua refund bersamaan
+// tidak bisa menulis entitlement basi yang menghidupkan Premium.
+async function adminRevoke(req, env) {
+  // Fail-closed + tanpa oracle konfigurasi: ADMIN_TOKEN
+  // hilang/lemah entropi (bukan sekadar <32 karakter: pola
+  // berulang 32 karakter ditolak adminTokenStrong) menjawab
+  // 401 "ditolak" yang sama persis dengan token salah; sebab
   // persis hanya di audit server. Bucket attempt dinilai
   // SEBELUM cek konfigurasi supaya probing konfigurasi ikut
   // terhitung. Token kuat acak membuat bucket fail global
@@ -63,36 +96,3 @@
     // entitlement basi tanpa pembayaran sah yang baru masuk.
     const current = await entitlement(env, order.user_id);
     const paidOrders = await env.DB.prepare(
-      "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
-      "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
-    next = recomputeEntitlement(paidOrders.results ?? paidOrders);
-    const at = nowSec();
-    let res;
-    if (!current) {
-      try {
-        res = await env.DB.prepare(
-          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at,version) " +
-          "VALUES(?,?,?,?,?,?,1)")
-          .bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
-            next ? null : at, next ? null : reason, at).run();
-      } catch { continue; } // race insert: ulangi sebagai CAS update
-    } else {
-      res = await env.DB.prepare(
-        "UPDATE entitlements SET plan=?,premium_until=?,revoked_at=?,revoke_reason=?," +
-        "updated_at=?,version=version+1 WHERE user_id=? AND version=?")
-        .bind(next?.plan ?? order.plan, next?.premium_until ?? null,
-          next ? null : at, next ? null : reason, at,
-          order.user_id, current.version ?? 0).run();
-    }
-    if (changesOf(res) === 1) break;
-    if (attempt === 4) throw new HttpError(409, "refund bersamaan, coba lagi");
-  }
-  if (transitioned) await audit(env, order.user_id, "premium_revoked", order.id);
-  return json({ ok: true, alreadyRefunded: !transitioned,
-    ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
-}
-
-// Retensi: data operasional kedaluwarsa dibersihkan berkala
-// (cron harian + oportunistik maks sekali sehari global).
-// Riwayat tombstone dan order keuangan tidak dihapus.
-async function retentionCleanup(env) {

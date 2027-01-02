@@ -1,3 +1,36 @@
+  // macet (termasuk linkId lama hilang) hanya dengan flag
+  // recoveryReplace + re-auth segar. Sync otomatis tidak
+  // pernah mengirim flag ini, jadi save tidak terganti diam-diam.
+  const recoveryReplace = b?.recoveryReplace === true;
+  const requireRecoveryAuth = async () => {
+    if (!recoveryReplace) return false;
+    return requireRecentAuth(env, user, b?.password, googleFromBody(b));
+  };
+
+  if (existing) {
+    const cls = classifySyncMetadata(existing.metadata);
+    const existingLink = cls.kind === "v2" ? cls.linkId : null;
+    const tombstoned = existingLink && await env.DB.prepare(
+      "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+      .bind(user.id, existingLink).first();
+    const deadBlob = existing.blob_version < generation ||
+      (existing.blob_version === generation && Boolean(tombstoned));
+    if (deadBlob) {
+      // Sisa restore sesudah DELETE (beda-link termasuk): blob
+      // sudah mati, PUT link baru dengan expectedVersion =
+      // generasi kini menggantinya atomik — tidak macet
+      // permanen menunggu DELETE link lama yang tak dikenal
+      // aplikasi. Link lama yang ter-tombstone tetap ditolak.
+      if (expected.value !== generation) {
+        await audit(env, user.id, "sync_put_conflict", "generasi-tombstone");
+        return syncVersionConflict(generation);
+      }
+      const history = await env.DB.prepare(
+        "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+        .bind(user.id, b.linkId).first();
+      if (history) {
+        await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
+        return json({ error: "sesi sudah dihapus, taut ulang",
           blobVersion: generation, linkId: b.linkId }, 409);
       }
       return finishBatch([
@@ -66,34 +99,3 @@
         return replaceStuckBlob(cls.linkId);
       await audit(env, user.id, "sync_put_conflict", "link-beda");
       return json({ error: "sesi sudah tertaut",
-        blobVersion: generation, linkId: cls.linkId }, 409);
-    }
-    if (expected.value !== existing.blob_version || expected.value !== generation) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
-    }
-    // Guard dekripsi: save lama wajib terbaca dan kekosongannya
-    // dinilai dari isi terdekripsi, bukan metadata yang bisa
-    // diubah tulis DB terbatas. Tidak terbaca = recovery/410.
-    let existingCounts;
-    try {
-      existingCounts = syncPayloadCounts(
-        JSON.parse(await decryptBlob(env, user, existing, cls)));
-    } catch {
-      if (await requireRecoveryAuth()) return replaceStuckBlob(null);
-      await audit(env, user.id, "sync_put_conflict", "tidak-terbaca");
-      return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
-        blobVersion: generation, linkId: cls.linkId }, 410);
-    }
-    // Save kosong tidak menimpa save berisi atas kata klien saja
-    // (explicitEmpty diabaikan): wajib intent terbitan server
-    // yang terikat user+link+versi+hash payload dan sekali pakai.
-    const needsIntent = counts.empty && !existingCounts.empty;
-    // PUT menyusut (sesi berkurang, belum kosong) adalah
-    // destruktif sebagian: token curian saja tidak cukup,
-    // wajib auth segar/password/Google. Sync rutin yang
-    // menambah/memperbarui sesi tidak menyusut dan tidak
-    // diganggu. Sisa jujur: ganti-isi jumlah sama dengan token
-    // curian = kompromi akun, diterima model sync otomatis.
-    const shrinks = !counts.empty && !existingCounts.empty &&
-      counts.accounts + counts.externalAgents <

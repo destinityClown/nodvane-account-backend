@@ -1,3 +1,34 @@
+        blobVersion: generation, linkId: cls.linkId }, 409);
+    }
+    if (expected.value !== existing.blob_version || expected.value !== generation) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
+    }
+    // Guard dekripsi: save lama wajib terbaca dan kekosongannya
+    // dinilai dari isi terdekripsi, bukan metadata yang bisa
+    // diubah tulis DB terbatas. Tidak terbaca = recovery/410.
+    let existingCounts;
+    try {
+      existingCounts = syncPayloadCounts(
+        JSON.parse(await decryptBlob(env, user, existing, cls)));
+    } catch {
+      if (await requireRecoveryAuth()) return replaceStuckBlob(null);
+      await audit(env, user.id, "sync_put_conflict", "tidak-terbaca");
+      return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
+        blobVersion: generation, linkId: cls.linkId }, 410);
+    }
+    // Save kosong tidak menimpa save berisi atas kata klien saja
+    // (explicitEmpty diabaikan): wajib intent terbitan server
+    // yang terikat user+link+versi+hash payload dan sekali pakai.
+    const needsIntent = counts.empty && !existingCounts.empty;
+    // PUT menyusut (sesi berkurang, belum kosong) adalah
+    // destruktif sebagian: token curian saja tidak cukup,
+    // wajib auth segar/password/Google. Sync rutin yang
+    // menambah/memperbarui sesi tidak menyusut dan tidak
+    // diganggu. Sisa jujur: ganti-isi jumlah sama dengan token
+    // curian = kompromi akun, diterima model sync otomatis.
+    const shrinks = !counts.empty && !existingCounts.empty &&
+      counts.accounts + counts.externalAgents <
         existingCounts.accounts + existingCounts.externalAgents;
     if (shrinks &&
         !(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) {
@@ -67,38 +98,3 @@
     return json({ error: "sesi sudah dihapus, taut ulang",
       blobVersion: generation, linkId: b.linkId }, 409);
   }
-  // INSERT kondisional satu pernyataan: generasi, riwayat
-  // tombstone, ketiadaan blob, sesi/epoch, klaim alias, dan
-  // fingerprint dinilai atomik bersama tulisan.
-  return finishBatch([
-    env.DB.prepare(
-      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at,empty) " +
-      "SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
-      "AND NOT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=?) " +
-      "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?)" +
-      writeGuardSql)
-      .bind(user.id, ciphertext, metadata, nextVersion, at,
-        counts.empty ? 1 : 0,
-        user.id, generation, user.id, user.id, b.linkId, ...writeGuardBinds),
-    bumpState, ...fingerprintStmts(),
-  ], 0);
-}
-
-// Blob hidup = versi persis generasi kini dan link tidak ada
-// di riwayat tombstone. Blob sisa restore sesudah DELETE
-// (versi lama / link terhapus) diperlakukan tidak ada.
-async function syncBlobTombstoned(env, userId, blob, generation) {
-  if (blob.blob_version !== generation) return true;
-  const cls = classifySyncMetadata(blob.metadata);
-  if (cls.kind !== "v2") return false;
-  const row = await env.DB.prepare(
-    "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
-    .bind(userId, cls.linkId).first();
-  return Boolean(row);
-}
-
-// Intent pengosongan terbitan server: hanya untuk menimpa save
-// berisi yang ada dengan set kosong, terikat link+versi+hash
-// payload persis, 5 menit, sekali pakai, wajib auth segar.
-async function syncEmptyIntent(req, env, user) {
-  if (!(await rateLimit(env, `sync-empty-intent:${user.id}`, 10)))

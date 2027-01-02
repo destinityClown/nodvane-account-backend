@@ -1,3 +1,38 @@
+  // INSERT kondisional satu pernyataan: generasi, riwayat
+  // tombstone, ketiadaan blob, sesi/epoch, klaim alias, dan
+  // fingerprint dinilai atomik bersama tulisan.
+  return finishBatch([
+    env.DB.prepare(
+      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at,empty) " +
+      "SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
+      "AND NOT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=?) " +
+      "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?)" +
+      writeGuardSql)
+      .bind(user.id, ciphertext, metadata, nextVersion, at,
+        counts.empty ? 1 : 0,
+        user.id, generation, user.id, user.id, b.linkId, ...writeGuardBinds),
+    bumpState, ...fingerprintStmts(),
+  ], 0);
+}
+
+// Blob hidup = versi persis generasi kini dan link tidak ada
+// di riwayat tombstone. Blob sisa restore sesudah DELETE
+// (versi lama / link terhapus) diperlakukan tidak ada.
+async function syncBlobTombstoned(env, userId, blob, generation) {
+  if (blob.blob_version !== generation) return true;
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind !== "v2") return false;
+  const row = await env.DB.prepare(
+    "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+    .bind(userId, cls.linkId).first();
+  return Boolean(row);
+}
+
+// Intent pengosongan terbitan server: hanya untuk menimpa save
+// berisi yang ada dengan set kosong, terikat link+versi+hash
+// payload persis, 5 menit, sekali pakai, wajib auth segar.
+async function syncEmptyIntent(req, env, user) {
+  if (!(await rateLimit(env, `sync-empty-intent:${user.id}`, 10)))
     return err(429, "terlalu sering");
   const b = await bodyJson(req);
   if (!validSyncLinkId(b?.linkId) ||
@@ -66,43 +101,3 @@ async function syncGet(env, user) {
       linkId: deadCls?.kind === "v2" ? deadCls.linkId : null }, 404);
   }
   const cls = classifySyncMetadata(blob.metadata);
-  if (cls.kind === "legacy") {
-    // linkId blob sendiri disertakan bila ada: recovery DELETE/
-    // PUT recoveryReplace tidak macet karena UUID lama hilang.
-    let legacyLinkId = null;
-    try {
-      const meta = JSON.parse(blob.metadata);
-      if (validSyncLinkId(meta?.linkId)) legacyLinkId = meta.linkId;
-    } catch {}
-    return json({ error: "sesi lama tidak terbaca, taut ulang",
-      blobVersion: generation, linkId: legacyLinkId }, 410);
-  }
-  if (!parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY))
-    return err(503, "sync belum tersedia");
-  let payload;
-  try {
-    payload = await decryptBlob(env, user, blob, cls);
-  } catch {
-    // Secret berganti/rusak atau ciphertext/metadata diubah: sesi
-    // tersimpan tidak terbaca, user taut ulang. Bukan 500.
-    return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
-      blobVersion: generation, linkId: cls.linkId }, 410);
-  }
-  // Stamp entitlement/owner disegarkan saat GET: refund/
-  // aktivasi sesudah PUT terakhir tidak meninggalkan stamp
-  // Premium basi di payload yang dikembalikan.
-  try {
-    const parsed = stripClientEntitlement(JSON.parse(payload));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      parsed.ownerAccountId = user.id;
-      parsed.ownerEmailMasked = maskEmail(user.email);
-      parsed.premium = premiumStatus(await entitlement(env, user.id));
-      payload = JSON.stringify(parsed);
-    }
-  } catch {}
-  return json({ exists: true, payload, linkId: cls.linkId,
-    blobVersion: blob.blob_version, updatedAt: blob.updated_at });
-}
-
-async function syncDelete(req, env, user) {
-  if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))

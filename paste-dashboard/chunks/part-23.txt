@@ -1,3 +1,43 @@
+  if (cls.kind === "legacy") {
+    // linkId blob sendiri disertakan bila ada: recovery DELETE/
+    // PUT recoveryReplace tidak macet karena UUID lama hilang.
+    let legacyLinkId = null;
+    try {
+      const meta = JSON.parse(blob.metadata);
+      if (validSyncLinkId(meta?.linkId)) legacyLinkId = meta.linkId;
+    } catch {}
+    return json({ error: "sesi lama tidak terbaca, taut ulang",
+      blobVersion: generation, linkId: legacyLinkId }, 410);
+  }
+  if (!parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY))
+    return err(503, "sync belum tersedia");
+  let payload;
+  try {
+    payload = await decryptBlob(env, user, blob, cls);
+  } catch {
+    // Secret berganti/rusak atau ciphertext/metadata diubah: sesi
+    // tersimpan tidak terbaca, user taut ulang. Bukan 500.
+    return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
+      blobVersion: generation, linkId: cls.linkId }, 410);
+  }
+  // Stamp entitlement/owner disegarkan saat GET: refund/
+  // aktivasi sesudah PUT terakhir tidak meninggalkan stamp
+  // Premium basi di payload yang dikembalikan.
+  try {
+    const parsed = stripClientEntitlement(JSON.parse(payload));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      parsed.ownerAccountId = user.id;
+      parsed.ownerEmailMasked = maskEmail(user.email);
+      parsed.premium = premiumStatus(await entitlement(env, user.id));
+      payload = JSON.stringify(parsed);
+    }
+  } catch {}
+  return json({ exists: true, payload, linkId: cls.linkId,
+    blobVersion: blob.blob_version, updatedAt: blob.updated_at });
+}
+
+async function syncDelete(req, env, user) {
+  if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))
     return err(429, "terlalu sering");
   const b = await bodyJson(req).catch(() => null);
   if (!(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) return reauthErr();
@@ -62,36 +102,3 @@
     env.DB.prepare(
       "UPDATE sync_state SET generation=generation+1,deleted_at=? " +
       "WHERE user_id=? AND generation=? AND NOT EXISTS(" +
-      `SELECT 1 FROM sync_blobs WHERE user_id=?) AND ${SESSION_GUARD_SQL}`)
-      .bind(at, user.id, expected.value, user.id,
-        ...sessionGuardBinds(user)),
-    env.DB.prepare(
-      "DELETE FROM sync_empty_intents WHERE user_id=? AND EXISTS(" +
-      "SELECT 1 FROM sync_state WHERE user_id=? AND generation=?)")
-      .bind(user.id, user.id, expected.value + 1),
-    // Fingerprint provenance ikut bersih sesudah DELETE sah:
-    // pewarisan basis ke akun lain tidak terblokir basi.
-    env.DB.prepare(
-      "DELETE FROM sync_fingerprints WHERE user_id=? AND EXISTS(" +
-      "SELECT 1 FROM sync_state WHERE user_id=? AND generation=?)")
-      .bind(user.id, user.id, expected.value + 1),
-  ]);
-  if (changesOf(results?.[2]) !== 1) {
-    const now = await ensureSyncState(env, user.id);
-    await audit(env, user.id, "sync_delete_conflict", "cas-race");
-    return syncVersionConflict(now?.generation ?? generation);
-  }
-  await audit(env, user.id, "sync_deleted");
-  return json({ ok: true, deletedAt: at, blobVersion: expected.value + 1,
-    backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
-}
-
-// Refund/chargeback manual owner (Lynk resmi hanya
-// payment.received/expired). Entitlement dihitung ulang dari
-// order paid tersisa dengan CAS version: dua refund bersamaan
-// tidak bisa menulis entitlement basi yang menghidupkan Premium.
-async function adminRevoke(req, env) {
-  // Fail-closed + tanpa oracle konfigurasi: ADMIN_TOKEN
-  // hilang/lemah entropi (bukan sekadar <32 karakter: pola
-  // berulang 32 karakter ditolak adminTokenStrong) menjawab
-  // 401 "ditolak" yang sama persis dengan token salah; sebab

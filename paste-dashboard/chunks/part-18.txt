@@ -1,3 +1,23 @@
+// Bind: claimAccountId, userId.
+const CLAIM_ID_BLOCK_SQL =
+  "EXISTS(SELECT 1 FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
+  "WHERE u.id=? AND u.id<>? AND u.deleted_at IS NULL " +
+  "AND COALESCE(sb.empty,0)=0 AND NOT (CASE WHEN json_valid(sb.metadata) " +
+  "THEN COALESCE(json_extract(sb.metadata,'$.aad')=3 AND " +
+  "json_extract(sb.metadata,'$.empty')=1,0) ELSE 0 END))";
+async function claimIdBlocked(env, claimAccountId, userId) {
+  if (!claimAccountId) return false;
+  const row = await env.DB.prepare(
+    `SELECT 1 AS x WHERE ${CLAIM_ID_BLOCK_SQL}`)
+    .bind(claimAccountId, userId).first();
+  return Boolean(row);
+}
+// Provenance fingerprint: identitas sesi yang masih tersimpan
+// berisi milik akun lain memblokir PUT ini walau stamp dicopot
+// dan klaim tidak dideklarasikan (laundering). Bind: hash...,
+// userId. Fingerprint basi milik akun yang save-nya sudah
+// kosong/terhapus tidak memblokir (pewarisan sesudah unlink).
+const fingerprintBlockSql = (n) => n === 0 ? "" :
   " AND NOT EXISTS(SELECT 1 FROM sync_fingerprints f " +
   "JOIN users fu ON fu.id=f.user_id " +
   "JOIN sync_blobs fsb ON fsb.user_id=f.user_id " +
@@ -46,6 +66,14 @@ async function syncPut(req, env, user) {
       return err(400, "claimOwnerEmail tidak valid");
     if (claimOwner === user.email) claimOwner = null;
   }
+  let claimOwnerId = null;
+  if (b?.claimOwnerAccountId !== undefined &&
+      b.claimOwnerAccountId !== null) {
+    const raw = String(b.claimOwnerAccountId).trim();
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(raw) || raw.includes("@"))
+      return err(400, "claimOwnerAccountId tidak valid");
+    if (raw !== user.id) claimOwnerId = raw;
+  }
   const intentToken = typeof b?.emptyIntentToken === "string" &&
     b.emptyIntentToken.length >= 16 && b.emptyIntentToken.length <= 128
     ? b.emptyIntentToken : null;
@@ -67,31 +95,3 @@ async function syncPut(req, env, user) {
   const existing = await env.DB.prepare(
     "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
     .bind(user.id).first();
-  // Klaim hanya dinilai untuk payload BERISI: klaim payload
-  // kosong tidak mewariskan apa pun dan hanya jadi oracle
-  // keberadaan save pemilik, jadi diabaikan. Payload berisi
-  // dinilai di SEMUA cabang (INSERT maupun UPDATE): PUT kosong
-  // dulu lalu PUT basis orang lain tidak mencuci klaim.
-  // Bucket per akun + per target inbox + per IP membatasi
-  // probing oracle walau akun penyerang berganti-ganti.
-  let claimInbox = null;
-  if (claimOwner && !counts.empty) {
-    claimInbox = normalizeEmailForRateLimit(claimOwner) ?? claimOwner;
-    const ownInbox = normalizeEmailForRateLimit(user.email) ?? user.email;
-    if (claimInbox === ownInbox) claimInbox = null;
-  }
-  if (claimInbox) {
-    if (!(await rateLimits(env, [
-      [`sync-claim:${user.id}`, 10],
-      [`sync-claim-target:${claimInbox}`, 30],
-      [`sync-claim-ip:${clientIp(req)}`, 30]])))
-      return err(429, "terlalu sering");
-    if (await claimBlocked(env, claimInbox, user.id)) {
-      await audit(env, user.id, "sync_put_conflict", "klaim-pemilik-lain");
-      return syncVersionConflict(generation);
-    }
-  }
-  // Fingerprint provenance dinilai tanpa syarat deklarasi:
-  // payload curian yang stamp-nya dicopot tetap tertangkap
-  // selama pemilik pertama masih menyimpan sesi yang sama.
-  const fpHashes = await Promise.all(syncFingerprintValues(parsed)

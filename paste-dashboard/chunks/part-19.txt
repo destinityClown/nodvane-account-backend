@@ -1,3 +1,35 @@
+  // Klaim hanya dinilai untuk payload BERISI: klaim payload
+  // kosong tidak mewariskan apa pun dan hanya jadi oracle
+  // keberadaan save pemilik, jadi diabaikan. Payload berisi
+  // dinilai di SEMUA cabang (INSERT maupun UPDATE): PUT kosong
+  // dulu lalu PUT basis orang lain tidak mencuci klaim.
+  // Bucket per akun + per target inbox + per IP membatasi
+  // probing oracle walau akun penyerang berganti-ganti.
+  let claimInbox = null;
+  if (claimOwner && !counts.empty) {
+    claimInbox = normalizeEmailForRateLimit(claimOwner) ?? claimOwner;
+    const ownInbox = normalizeEmailForRateLimit(user.email) ?? user.email;
+    if (claimInbox === ownInbox) claimInbox = null;
+  }
+  const claimId = claimOwnerId && !counts.empty ? claimOwnerId : null;
+  if (claimInbox || claimId) {
+    if (!(await rateLimits(env, [
+      [`sync-claim:${user.id}`, 10],
+      ...(claimInbox
+        ? [[`sync-claim-target:${claimInbox}`, 30]] : []),
+      ...(claimId ? [[`sync-claim-target-id:${claimId}`, 30]] : []),
+      [`sync-claim-ip:${clientIp(req)}`, 30]])))
+      return err(429, "terlalu sering");
+    if (await claimBlocked(env, claimInbox, user.id) ||
+        await claimIdBlocked(env, claimId, user.id)) {
+      await audit(env, user.id, "sync_put_conflict", "klaim-pemilik-lain");
+      return syncVersionConflict(generation);
+    }
+  }
+  // Fingerprint provenance dinilai tanpa syarat deklarasi:
+  // payload curian yang stamp-nya dicopot tetap tertangkap
+  // selama pemilik pertama masih menyimpan sesi yang sama.
+  const fpHashes = await Promise.all(syncFingerprintValues(parsed)
     .map((v) => sha256Hex(`nodvane-fp-v1:${v}`)));
   if (await fingerprintBlocked(env, fpHashes, user.id)) {
     await audit(env, user.id, "sync_put_conflict", "fingerprint-pemilik-lain");
@@ -22,9 +54,11 @@
   // epoch kini (in-flight reset kalah), klaim alias, fingerprint.
   const writeGuardSql =
     ` AND ${SESSION_GUARD_SQL} AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})` +
+    ` AND (? IS NULL OR NOT ${CLAIM_ID_BLOCK_SQL})` +
     fingerprintBlockSql(fpHashes.length);
   const writeGuardBinds = [...sessionGuardBinds(user),
     claimInbox, claimInbox, user.id,
+    claimId, claimId, user.id,
     ...(fpHashes.length ? [...fpHashes, user.id] : [])];
   // Registrasi fingerprint hanya bila blob tulisan INI yang
   // mendarat (ciphertext unik per PUT): kalah race tidak
@@ -60,41 +94,9 @@
     }
     await audit(env, user.id, "sync_put",
       `v${nextVersion} ${payloadBytes}B` +
-      (counts.empty ? " kosong" : "") + (claimInbox ? " klaim" : ""));
+      (counts.empty ? " kosong" : "") +
+      ((claimInbox || claimId) ? " klaim" : ""));
     return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
       versionGuard: true });
   };
   // Recovery eksplisit: ganti blob legacy/rusak/beda-link yang
-  // macet (termasuk linkId lama hilang) hanya dengan flag
-  // recoveryReplace + re-auth segar. Sync otomatis tidak
-  // pernah mengirim flag ini, jadi save tidak terganti diam-diam.
-  const recoveryReplace = b?.recoveryReplace === true;
-  const requireRecoveryAuth = async () => {
-    if (!recoveryReplace) return false;
-    return requireRecentAuth(env, user, b?.password, googleFromBody(b));
-  };
-
-  if (existing) {
-    const cls = classifySyncMetadata(existing.metadata);
-    const existingLink = cls.kind === "v2" ? cls.linkId : null;
-    const tombstoned = existingLink && await env.DB.prepare(
-      "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
-      .bind(user.id, existingLink).first();
-    const deadBlob = existing.blob_version < generation ||
-      (existing.blob_version === generation && Boolean(tombstoned));
-    if (deadBlob) {
-      // Sisa restore sesudah DELETE (beda-link termasuk): blob
-      // sudah mati, PUT link baru dengan expectedVersion =
-      // generasi kini menggantinya atomik — tidak macet
-      // permanen menunggu DELETE link lama yang tak dikenal
-      // aplikasi. Link lama yang ter-tombstone tetap ditolak.
-      if (expected.value !== generation) {
-        await audit(env, user.id, "sync_put_conflict", "generasi-tombstone");
-        return syncVersionConflict(generation);
-      }
-      const history = await env.DB.prepare(
-        "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
-        .bind(user.id, b.linkId).first();
-      if (history) {
-        await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
-        return json({ error: "sesi sudah dihapus, taut ulang",
