@@ -56,13 +56,6 @@ function orderStatusReason(order, at = nowSec()) {
     reason: Object.hasOwn(reasons, order.status) ? reasons[order.status] : "unknown" };
 }
 
-// Tanda tangan webhook Lynk v1 (deprecated, FAQ Open API Lynk.id):
-// sha256_hex(str(grandTotal) + str(refId) + str(message_id) + MerchantKey)
-// grandTotal = data.message_data.totals.grandTotal.
-async function lynkSignature(grandTotal, refId, messageId, merchantKey) {
-  const total = Number.isInteger(Number(grandTotal)) ? String(Number(grandTotal)) : String(grandTotal);
-  return sha256Hex(`${total}${refId}${messageId}${merchantKey}`);
-}
 
 // Tanda tangan webhook Lynk v2 (resmi, api.lynk.id/docs):
 // lowercase hex HMAC-SHA256(key=MerchantKey,
@@ -89,8 +82,8 @@ async function verifyLynkSignatureV2(
 // webhook uji nyata; parser menerima varian field FAQ resmi plus
 // JSON-string bersarang (data/message_data/items/utm_params sebagai
 // string). Pelonggaran ekstraksi aman: aktivasi tetap wajib
-// signature Merchant Key atas grandTotal+refId+message_id hasil
-// ekstraksi, jadi field salah tebak hanya berujung 401.
+// signature v2 HMAC atas raw body persis, jadi field salah tebak
+// hanya berujung penolakan, bukan aktivasi.
 function asObject(v) {
   if (v && typeof v === "object") return v;
   if (typeof v === "string" && v.trim()) {
@@ -101,3 +94,13 @@ function asObject(v) {
 }
 function normalizeEvent(v) {
   if (typeof v !== "string") return null;
+  const e = v.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (e === "payment_received") return "payment.received";
+  if (e === "payment_expired") return "payment.expired";
+  return e || null;
+}
+function parseLynkWebhook(body) {
+  const root = asObject(body);
+  const data = asObject(root.data ?? root);
+  const md = asObject(data.message_data ?? data.messageData ?? root.message_data);
+  const totals = asObject(md.totals ?? data.totals ?? root.totals);

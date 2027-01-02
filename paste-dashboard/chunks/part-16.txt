@@ -1,0 +1,100 @@
+    return err(503, "sync belum tersedia");
+  let payload;
+  try {
+    payload = await decryptBlob(env, user, blob, cls);
+  } catch {
+    // Secret berganti/rusak atau ciphertext/metadata diubah: sesi
+    // tersimpan tidak terbaca, user taut ulang. Bukan 500.
+    return err(410, "sesi tersimpan tidak terbaca, taut ulang");
+  }
+  return json({ exists: true, payload, linkId: cls.linkId,
+    blobVersion: blob.blob_version, updatedAt: blob.updated_at });
+}
+
+async function syncDelete(req, env, user) {
+  if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req).catch(() => null);
+  if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
+  await ensureSyncState(env, user.id);
+  const at = nowSec();
+  // Satu transaksi: link masuk riwayat tombstone, blob hilang,
+  // generasi naik (tidak reset). Replay PUT link lama sesudah ini
+  // ditolak riwayat + generasi, kapan pun.
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO sync_link_history(user_id,link_id,deleted_at) " +
+      "SELECT user_id,json_extract(metadata,'$.linkId'),? FROM sync_blobs " +
+      "WHERE user_id=? AND json_extract(metadata,'$.v')=2 " +
+      "AND json_extract(metadata,'$.linkId') IS NOT NULL").bind(at, user.id),
+    env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+    env.DB.prepare(
+      "UPDATE sync_state SET generation=generation+1,deleted_at=? WHERE user_id=?")
+      .bind(at, user.id),
+    env.DB.prepare("DELETE FROM sync_empty_intents WHERE user_id=?").bind(user.id),
+  ]);
+  const state = await env.DB.prepare(
+    "SELECT generation FROM sync_state WHERE user_id=?").bind(user.id).first();
+  await audit(env, user.id, "sync_deleted");
+  return json({ ok: true, deletedAt: at, blobVersion: state?.generation ?? 0,
+    backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
+}
+
+// Refund/chargeback manual owner (Lynk resmi hanya
+// payment.received/expired). Entitlement dihitung ulang dari
+// order paid tersisa dengan CAS version: dua refund bersamaan
+// tidak bisa menulis entitlement basi yang menghidupkan Premium.
+async function adminRevoke(req, env) {
+  // 20 token salah/jam per IP mengunci endpoint untuk IP itu;
+  // panggilan admin sah maks 60/jam global.
+  const ip = clientIp(req);
+  if ((await rateCount(env, `admin-fail:${ip}`)) >= 20)
+    return err(429, "terlalu sering");
+  const givenHash = await sha256Hex(req.headers.get("x-admin-token") ?? "");
+  const expectedHash = env.ADMIN_TOKEN ? await sha256Hex(env.ADMIN_TOKEN) : null;
+  if (!expectedHash || !timingSafeEqual(givenHash, expectedHash)) {
+    await rateLimit(env, `admin-fail:${ip}`, Number.MAX_SAFE_INTEGER);
+    return err(401, "ditolak");
+  }
+  if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
+  const b = await bodyJson(req);
+  if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
+    return err(400, "orderId wajib");
+  const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
+  if (!order) return err(404, "order tidak dikenal");
+  // Uang masuk tanpa fulfilment (expired dibayar telat) yang sudah
+  // di-refund manual di Lynk: tandai refunded, entitlement utuh.
+  if (order.status === "expired" ||
+      (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
+    await env.DB.prepare(
+      "UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
+      .bind(order.id).run();
+    await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
+    return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
+  }
+  if (order.status !== "paid" && order.status !== "refunded")
+    return err(409, "order belum paid");
+  let transitioned = false;
+  if (order.status === "paid") {
+    const res = await env.DB.prepare(
+      "UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
+      .bind(order.id).run();
+    transitioned = changesOf(res) === 1;
+  }
+  const reason = String(b?.reason ?? "refund").slice(0, 100);
+  let next = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const paidOrders = await env.DB.prepare(
+      "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
+      "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
+    next = recomputeEntitlement(paidOrders.results ?? paidOrders);
+    const current = await entitlement(env, order.user_id);
+    const at = nowSec();
+    let res;
+    if (!current) {
+      try {
+        res = await env.DB.prepare(
+          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at,version) " +
+          "VALUES(?,?,?,?,?,?,1)")
+          .bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
+            next ? null : at, next ? null : reason, at).run();

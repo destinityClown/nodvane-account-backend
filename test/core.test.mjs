@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   PLANS, PASSWORD_PBKDF2_ITERATIONS, maskEmail, hashPassword, verifyPassword, premiumStatus,
-  applyPlan, lynkSignature, lynkSignatureV2, verifyLynkSignatureV2, parseLynkWebhook, payloadShape,
-  validSyncLinkId, validateSyncPayload, parseSyncEncryptionKey,
+  applyPlan, lynkSignatureV2, verifyLynkSignatureV2, parseLynkWebhook, payloadShape,
+  validSyncLinkId, validateSyncPayload, syncPayloadCounts, parseSyncEncryptionKey,
   encryptSyncPayload, decryptSyncPayload, classifySyncMetadata,
+  isAllowedCheckoutUrl, validateGoogleClaims, syncAad, syncMetaExtra,
 } from "../src/core.js";
 
 test("harga keputusan owner", () => {
@@ -51,14 +52,6 @@ test("status premium + tenggang offline 7 hari", () => {
   assert.equal(premiumStatus({ plan: "permanent", revoked_at: at }, at).premium, false);
   assert.equal(premiumStatus(null, at).premium, false);
 });
-test("tanda tangan webhook lynk sesuai rumus resmi", async () => {
-  // FAQ resmi Lynk: sha256_hex(str(grandTotal)+str(refId)+str(message_id)+MerchantKey)
-  const sig = await lynkSignature(9000, "REF1", "MSG1", "merchant-secret");
-  assert.equal(sig, createHash("sha256").update("9000REF1MSG1merchant-secret").digest("hex"));
-  assert.match(sig, /^[0-9a-f]{64}$/);
-  assert.notEqual(sig, await lynkSignature(49000, "REF1", "MSG1", "merchant-secret"));
-  assert.notEqual(sig, await lynkSignature(9000, "REF1", "MSG1", "salah"));
-});
 test("parse webhook: utm_content order token", () => {
   const p = parseLynkWebhook({
     event: "payment.received", message_id: "M1",
@@ -69,8 +62,10 @@ test("parse webhook: utm_content order token", () => {
     refId: "R1", grandTotal: 9000, customerPay: null, blockId: "B1", blockIds: ["B1"], orderToken: "ORD1" });
 });
 test("sync v2: linkId + payload + secret + enkripsi AAD user", async () => {
-  assert.ok(validSyncLinkId("a".repeat(16)));
-  assert.ok(validSyncLinkId("Link_123-ABCxyz09"));
+  assert.ok(validSyncLinkId("11111111-2222-4333-8444-000000000001"));
+  assert.ok(validSyncLinkId("a".repeat(32)));
+  assert.ok(!validSyncLinkId("a".repeat(16)));
+  assert.ok(!validSyncLinkId("link-utama-123456"));
   assert.ok(!validSyncLinkId("pendek"));
   assert.ok(!validSyncLinkId("a".repeat(129)));
   assert.ok(!validSyncLinkId("ada spasi di sini!!"));
@@ -100,8 +95,16 @@ test("sync v2: linkId + payload + secret + enkripsi AAD user", async () => {
     "user-1", ciphertext, nonce));
   // Klasifikasi: v2 dikenali, legacy v1/rusak = legacy.
   assert.deepEqual(classifySyncMetadata(JSON.stringify(
-    { v: 2, cipher: "aes-256-gcm", linkId: "a".repeat(16), nonce: "b".repeat(16) })),
-    { kind: "v2", linkId: "a".repeat(16), nonce: "b".repeat(16), aad: 1 });
+    { v: 2, cipher: "aes-256-gcm", linkId: "a".repeat(32), nonce: "b".repeat(16) })),
+    { kind: "v2", linkId: "a".repeat(32), nonce: "b".repeat(16), aad: 1, counts: null });
+  // aad:3 wajib metadata hitungan lengkap; kurang = legacy.
+  assert.equal(classifySyncMetadata(JSON.stringify(
+    { v: 2, cipher: "aes-256-gcm", linkId: "a".repeat(32), nonce: "b".repeat(16),
+      aad: 3, accounts: 1 })).kind, "legacy");
+  assert.deepEqual(classifySyncMetadata(JSON.stringify(
+    { v: 2, cipher: "aes-256-gcm", linkId: "a".repeat(32), nonce: "b".repeat(16),
+      aad: 3, accounts: 1, externalAgents: 0, profile: true, empty: false })).counts,
+    { accounts: 1, externalAgents: 0, hasProfile: true, empty: false });
   assert.equal(classifySyncMetadata(JSON.stringify(
     { version: 1, cipher: "aes-256-gcm", salt: "a".repeat(22),
       nonce: "b".repeat(16), kdf: { name: "argon2id" } })).kind, "legacy");
@@ -175,4 +178,72 @@ test("recompute entitlement dari order paid tersisa", async () => {
     { status: "expired", reason: "order_expired" });
   assert.deepEqual(orderStatusReason({ status: "paid", created_at: at }, at),
     { status: "paid", reason: null });
+});
+
+test("kosong menyeluruh: Muse + external + cookie + profil + kunci asing", () => {
+  const empty = { schemaVersion: 4, accounts: [], accountCookies: {},
+    externalAgents: [], profile: {}, profileReset: true };
+  assert.equal(syncPayloadCounts(empty).empty, true);
+  assert.equal(syncPayloadCounts({ ...empty, accounts: [1] }).empty, false);
+  assert.equal(syncPayloadCounts({ ...empty, externalAgents: [1] }).empty, false);
+  assert.equal(syncPayloadCounts({ ...empty, accountCookies: { a: "x" } }).empty, false);
+  assert.equal(syncPayloadCounts({ ...empty, profile: { name: "Limes" } }).empty, false);
+  assert.equal(syncPayloadCounts({ ...empty, profile: { name: "" } }).empty, true);
+  assert.equal(syncPayloadCounts({ ...empty, asing: { isi: 1 } }).empty, false);
+  assert.deepEqual(syncPayloadCounts({ accounts: [1, 2], externalAgents: [1],
+    profile: { name: "x" } }),
+    { accounts: 2, externalAgents: 1, hasProfile: true, empty: false });
+});
+
+test("stamp owner klien wajib cocok sesi; AAD v3 memuat metadata+owner", async () => {
+  assert.ok(validateSyncPayload(
+    JSON.stringify({ accounts: [], ownerAccountId: "orang-lain" }), "user-1"));
+  assert.ok(validateSyncPayload(
+    JSON.stringify({ accounts: [], ownerEmailMasked: "x**@example.com" }),
+    "user-1", "u**@example.com"));
+  assert.equal(validateSyncPayload(
+    JSON.stringify({ accounts: [], ownerAccountId: "user-1",
+      ownerEmailMasked: "u**@example.com" }), "user-1", "u**@example.com"), null);
+  const key = parseSyncEncryptionKey(Buffer.alloc(32, 7).toString("base64"));
+  const counts = { accounts: 1, externalAgents: 0, hasProfile: false, empty: false };
+  const aad = syncAad("user-1", "a".repeat(32), 3, syncMetaExtra(counts, "user-1"));
+  const { ciphertext, nonce } = await encryptSyncPayload(key, "user-1", "isi", aad);
+  assert.equal(await decryptSyncPayload(key, "user-1", ciphertext, nonce, aad), "isi");
+  // Metadata diubah (accounts 1 -> 0): AAD beda, gagal buka.
+  const tampered = syncAad("user-1", "a".repeat(32), 3,
+    syncMetaExtra({ ...counts, accounts: 0, empty: true }, "user-1"));
+  await assert.rejects(decryptSyncPayload(key, "user-1", ciphertext, nonce, tampered));
+});
+
+test("checkout URL hanya host Lynk resmi https", () => {
+  assert.ok(isAllowedCheckoutUrl("https://lynk.id/senshiner/abc/checkout"));
+  assert.ok(isAllowedCheckoutUrl("https://www.lynk.id/abc"));
+  assert.ok(!isAllowedCheckoutUrl("https://lynk.id.jahat.example/abc"));
+  assert.ok(!isAllowedCheckoutUrl("https://jahat.example/lynk.id"));
+  assert.ok(!isAllowedCheckoutUrl("http://lynk.id/abc"));
+  assert.ok(!isAllowedCheckoutUrl("https://user:pass@lynk.id/abc"));
+  assert.ok(!isAllowedCheckoutUrl("https://lynk.id:8443/abc"));
+  assert.ok(!isAllowedCheckoutUrl("bukan-url"));
+});
+
+test("klaim Google: null/iat/nbf/nonce/aud ditolak rapi", () => {
+  const at = 1_700_000_000;
+  const header = { alg: "RS256", kid: "k1", typ: "JWT" };
+  const payload = { aud: "client", iss: "https://accounts.google.com",
+    exp: at + 600, iat: at - 60, email: "u@example.com",
+    email_verified: true, sub: "sub-1" };
+  assert.ok(validateGoogleClaims(header, payload, "client", at));
+  assert.ok(!validateGoogleClaims(null, payload, "client", at));
+  assert.ok(!validateGoogleClaims(header, null, "client", at));
+  assert.ok(!validateGoogleClaims(header, [payload], "client", at));
+  assert.ok(!validateGoogleClaims({ ...header, kid: null }, payload, "client", at));
+  assert.ok(!validateGoogleClaims(header, { ...payload, aud: ["client"] }, "client", at));
+  assert.ok(!validateGoogleClaims(header, { ...payload, iat: at + 3600 }, "client", at));
+  assert.ok(!validateGoogleClaims(header, { ...payload, iat: at - 7200 }, "client", at));
+  assert.ok(!validateGoogleClaims(header, { ...payload, nbf: at + 3600 }, "client", at));
+  assert.ok(validateGoogleClaims(header, { ...payload, nbf: at - 60 }, "client", at));
+  assert.ok(!validateGoogleClaims(header, { ...payload, nonce: "abc" }, "client", at));
+  assert.ok(!validateGoogleClaims(header, payload, "client", at, "abc"));
+  assert.ok(validateGoogleClaims(header, { ...payload, nonce: "abc" }, "client", at, "abc"));
+  assert.ok(!validateGoogleClaims(header, { ...payload, nonce: "abc" }, "client", at, "xyz"));
 });

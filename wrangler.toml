@@ -1,10 +1,9 @@
 # Worker backend Akun & Premium Nodvane — TERDEPLOY (Worker + D1
-# nodvane-account, health ok). Live /auth/config google=true
-# email=true (terverifikasi 1 Jan 2027); checkout diisi 1 Jan 2027
-# untuk TES pembayaran Rp1 (produk bulanan hidden sementara Rp1,
-# permanen Rp49.000 hidden) — gerbang pembayaran harga normal di
-# DEPLOY-CHECKLIST.md belum lolos, jangan klaim Premium bisa dibeli
-# harga normal sebelum tes work + harga kembali Rp9.000.
+# nodvane-account, health ok). Live /auth/config google/email/
+# checkout/sync true (terverifikasi 1-2 Jan 2027). Binding live
+# versi aktif 2 Jan 2027 terverifikasi nama saja via wrangler:
+# tidak ada ALLOW_DEV_TOKENS / LYNK_TEST_MIN_AMOUNT_IDR /
+# ADMIN_TOKEN. Kode 0.8.55 tidak lagi membaca dua flag pertama.
 name = "nodvane-account"
 main = "src/index.js"
 workers_dev = true
@@ -13,6 +12,10 @@ compatibility_date = "2026-01-01"
 # Workers Logs: diagnostik webhook (bentuk payload saja, tanpa nilai)
 [observability]
 enabled = true
+
+# Retensi data operasional harian (scheduled handler).
+[triggers]
+crons = ["17 3 * * *"]
 
 [[d1_databases]]
 binding = "DB"
@@ -23,8 +26,7 @@ database_id = "6b27a68e-d95e-48ca-88f3-82b00b4b4b92"
 [vars]
 # Bukan secret. Isi dari produk Lynk owner + Google Cloud owner.
 GOOGLE_CLIENT_ID = "151352108955-1fav9ge9ci9hkc4uu8m0bec4t3n5ojcj.apps.googleusercontent.com"
-# Produk Lynk Senshiner (hidden; bulanan sementara Rp1 untuk tes
-# 1 Jan 2027, sesudah work kembali Rp9.000; permanen Rp49.000).
+# Produk Lynk Senshiner (hidden; bulanan Rp9.000, permanen Rp49.000).
 LYNK_CHECKOUT_URL_MONTHLY = "https://lynk.id/senshiner/m1j1xpx1y342/checkout"
 LYNK_CHECKOUT_URL_PERMANENT = "https://lynk.id/senshiner/deoev8eenzx9/checkout"
 LYNK_BLOCK_MONTHLY = "6b361f5354ca4e802c7cef38-2147-9105702200-1798709075149"

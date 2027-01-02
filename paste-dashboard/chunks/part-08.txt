@@ -1,90 +1,104 @@
-    if (await rateLimit(env, "lynk-diag", 120))
-      await env.DB.prepare(
-        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
-      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
-  } catch {}
+      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject, text }),
+    });
+    return res.ok ? {} : { failed: true };
+  } catch { return { failed: true }; }
+}
+async function issueEmailToken(env, user, purpose) {
+  const at = nowSec();
+  // Token segar yang masih hidup tidak diganti: request berulang
+  // tidak membatalkan kode di mailbox pemilik dan tidak menghabiskan
+  // kuota kirim alamat itu.
+  const recent = await env.DB.prepare(
+    "SELECT token_hash FROM email_tokens WHERE user_id=? AND purpose=? " +
+    "AND used_at IS NULL AND expires_at>? AND COALESCE(created_at,0)>? LIMIT 1"
+  ).bind(user.id, purpose, at, at - EMAIL_TOKEN_REISSUE_COOLDOWN_SEC).first();
+  if (recent) return { throttled: true };
+  // Gabungan register+reset: maks 5 email token per alamat per jam.
+  if (!(await rateLimit(env, `email-send:${user.email}`, 5)))
+    return { throttled: true };
+  await env.DB.prepare(
+    "UPDATE email_tokens SET used_at=? WHERE user_id=? AND purpose=? AND used_at IS NULL"
+  ).bind(at, user.id, purpose).run();
+  const token = randomToken(24);
+  await env.DB.prepare(
+    "INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)"
+  ).bind(await sha256Hex(token), user.id, purpose, at + EMAIL_TOKEN_TTL_SEC, at).run();
+  return sendEmailToken(env, user.email, purpose, token);
+}
+function emailDelivery(env, sent) {
+  if (sent?.throttled || (sent && !sent.failed)) return "queued";
+  return authConfig(env).email ? "failed" : "not_configured";
+}
+// Konsumsi token atomik satu pernyataan: dua request bersamaan
+// dengan token sama, hanya satu yang menang.
+async function consumeEmailToken(env, token, purpose) {
+  if (typeof token !== "string" || token.length < 16 || token.length > 128) return null;
+  const at = nowSec();
+  const row = await env.DB.prepare(
+    "UPDATE email_tokens SET used_at=? WHERE token_hash=? AND purpose=? " +
+    "AND used_at IS NULL AND expires_at>? RETURNING user_id"
+  ).bind(at, await sha256Hex(token), purpose, at).first();
+  return row?.user_id ?? null;
 }
 
-async function lynkWebhook(req, env) {
-  const { body, meta, raw } = await webhookBody(req);
-  const p = parseLynkWebhook(body);
-  const given = (req.headers.get("x-lynk-signature") ?? "").trim();
-  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
-  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
-  const diag = {
-    method: req.method,
-    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
-    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
-    ...meta,
-    event: safeEventName(p.event),
-    fields: {
-      messageId: p.messageId == null ? null : typeof p.messageId,
-      refId: p.refId == null ? null : typeof p.refId,
-      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
-      blockId: p.blockId != null, orderToken: p.orderToken != null,
-      customerPay: p.customerPay == null ? null : typeof p.customerPay,
-    },
-    signaturePresent: !!given, signatureLength: given.length,
-    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
-    timestampPresent: !!timestamp,
-    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
-    shape: payloadShape(body).slice(0, 1200),
-  };
-  const reply = async (outcome, response) => {
-    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
-    return response;
-  };
-  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
-  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
-  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !given && !givenV2))
-    return reply("test", json({ ok: true, test: true }));
-  if (!env.LYNK_MERCHANT_KEY)
-    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
-  if (!p.messageId || !p.refId || p.grandTotal == null)
-    return reply("missing_fields",
-      json({ error: "field webhook kurang", diag: { event: diag.event, fields: diag.fields, shape: diag.shape } }, 400));
-  // V2 resmi: HMAC timestamp+newline+raw body, toleransi 5 menit.
-  // Bila header v2 hadir wajib lolos v2 (tanpa fallback downgrade
-  // ke v1). V1 hanya untuk delivery lama tanpa header v2.
-  let signatureVersion = null;
-  if (givenV2 || timestamp) {
-    if (!(await verifyLynkSignatureV2(timestamp, raw, givenV2, env.LYNK_MERCHANT_KEY)))
-      return reply("bad_signature_v2", err(401, "tanda tangan tidak valid"));
-    signatureVersion = "v2";
-  } else {
-    const expected = await lynkSignature(p.grandTotal, p.refId, p.messageId, env.LYNK_MERCHANT_KEY);
-    if (!timingSafeEqual(expected, given.toLowerCase()))
-      return reply("bad_signature", err(401, "tanda tangan tidak valid"));
-    signatureVersion = "v1";
+async function register(req, env) {
+  const b = await bodyJson(req);
+  const email = normalizeEmail(b?.email);
+  if (!email || !validNewPassword(b?.password))
+    return err(400, "email/password tidak valid");
+  const ip = clientIp(req);
+  if (!(await rateLimits(env, [
+    [`register:${email}:${ip}`, 5], [`register-ip:${ip}`, 60],
+    ["register-global", 5000]]))) return err(429, "terlalu sering");
+  // Jangan membuat akun yang tidak akan pernah bisa diverifikasi.
+  if (!authConfig(env).email) return err(501, "email belum dikonfigurasi");
+  // Hash selalu dihitung (baru maupun sudah terdaftar) supaya
+  // waktu respons tidak membedakan keberadaan akun. Password
+  // register hanya sementara: verifikasi mailbox yang menetapkan
+  // password sah (lihat verify-email), jadi pre-hijack mati.
+  const passwordHash = await hashPassword(b.password);
+  const findExisting = () => env.DB.prepare(
+    "SELECT id,email,email_verified_at FROM users WHERE email=? AND deleted_at IS NULL")
+    .bind(email).first();
+  let existing = await findExisting();
+  if (!existing) {
+    const user = { id: randomId(), email };
+    try {
+      await env.DB.prepare(
+        "INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)"
+      ).bind(user.id, email, passwordHash, nowSec()).run();
+      const sent = await issueEmailToken(env, user, "verify");
+      await audit(env, user.id, "register");
+      return json({ ok: true, emailDelivery: emailDelivery(env, sent) }, 202);
+    } catch {
+      // Race register bersamaan: yang kalah memperlakukan baris
+      // pemenang seperti akun yang sudah ada, bukan 500.
+      existing = await findExisting();
+      if (!existing) throw new HttpError(500, "kesalahan server");
+    }
   }
-  diag.signatureVersion = signatureVersion;
-  // Sample Test URL: payment.received bertanda TEST, signed seperti
-  // asli. Jawab 200 sesudah signature lolos, jangan fulfil.
-  if (p.messageTitle === "TEST Webhook POST")
-    return reply("test_signed", json({ ok: true, test: true }));
-  if (p.event !== "payment.received" && p.event !== "payment.expired")
-    return reply("ignored", json({ ok: true, ignored: p.event }));
-  // Event rejected BUKAN duplicate permanen: delivery ulang dengan
-  // payload/konfigurasi yang sudah benar diproses lagi. Applied /
-  // duplicate tetap duplicate, aktivasi tidak pernah dua kali
-  // (gerbang status order paid di bawah).
-  const seen = await env.DB.prepare("SELECT result FROM payment_events WHERE message_id=?")
-    .bind(String(p.messageId)).first();
-  if (seen && seen.result !== "rejected")
-    return reply("duplicate", json({ ok: true, duplicate: true }));
-  const order = p.orderToken
-    ? await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(p.orderToken).first() : null;
-  const record = (result) => env.DB.prepare(
-    "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
-    "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
-    "result=excluded.result,received_at=excluded.received_at"
-  ).bind(String(p.messageId), order?.id ?? null, p.event, result, nowSec()).run();
-  if (!order) { await record("rejected"); return reply("rejected_order", err(422, "order tidak dikenal")); }
-  if (p.event === "payment.expired") {
-    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-      .bind(order.id).run();
-    await record("applied");
-    return reply("expired_applied", json({ ok: true }));
+  if (!existing.email_verified_at) {
+    // Password TIDAK ditimpa; hanya kode verifikasi ke mailbox.
+    const sent = await issueEmailToken(env, existing, "verify");
+    return json({ ok: true, emailDelivery: emailDelivery(env, sent) }, 202);
   }
-  // Fail-closed: hanya order pending segar milik user aktif yang
-  // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
+  // Jawaban sama untuk email terverifikasi: jangan jadi oracle akun.
+  return json({ ok: true, emailDelivery: "queued" }, 202);
+}
+
+async function login(req, env) {
+  const b = await bodyJson(req);
+  const email = normalizeEmail(b?.email);
+  if (!email || typeof b?.password !== "string" || b.password.length > PASSWORD_MAX_LENGTH)
+    return err(400, "tidak valid");
+  const ip = clientIp(req);
+  // Anti-lockout: batas ketat per email+IP dan per IP; bucket per
+  // email saja longgar (100/jam) supaya penyerang tidak mengunci
+  // korban dari IP lain.
+  if (!(await rateLimits(env, [
+    [`login:${email}:${ip}`, 10], [`login-ip:${ip}`, 100],
+    [`login-email:${email}`, 100], ["login-global", 20000]])))
+    return err(429, "terlalu sering");
+  const user = await env.DB.prepare(
+    "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+  // PBKDF2 selalu jalan, termasuk email tak dikenal / akun Google

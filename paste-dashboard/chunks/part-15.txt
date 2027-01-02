@@ -1,0 +1,100 @@
+        .bind(claimOwner, user.id).first();
+      if (ownerSave) {
+        await audit(env, user.id, "sync_put_conflict", "klaim-pemilik-lain");
+        return err(409, "basis milik akun lain");
+      }
+    }
+    // INSERT kondisional satu pernyataan: generasi, riwayat
+    // tombstone, ketiadaan blob, dan klaim pemilik dinilai atomik
+    // bersama tulisan — race PUT/DELETE/save pemilik tidak bisa
+    // menyelip di antara cek dan tulis.
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) " +
+        "SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
+        "AND NOT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=?) " +
+        "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?) " +
+        "AND (? IS NULL OR NOT EXISTS(SELECT 1 FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
+        "WHERE u.email=? AND u.id<>? AND u.deleted_at IS NULL))")
+        .bind(user.id, ciphertext, metadata, nextVersion, at,
+          user.id, generation, user.id, user.id, b.linkId,
+          claimOwner, claimOwner, user.id),
+      bumpState,
+    ]);
+    if (changesOf(results?.[0]) !== 1) {
+      // Kalah race: nilai ulang sebabnya dari keadaan segar.
+      const nowState = await ensureSyncState(env, user.id);
+      const nowBlob = await env.DB.prepare(
+        "SELECT metadata FROM sync_blobs WHERE user_id=?").bind(user.id).first();
+      if (!nowBlob && claimOwner) {
+        const ownerSave = await env.DB.prepare(
+          "SELECT u.id FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
+          "WHERE u.email=? AND u.id<>? AND u.deleted_at IS NULL LIMIT 1")
+          .bind(claimOwner, user.id).first();
+        if (ownerSave) {
+          await audit(env, user.id, "sync_put_conflict", "klaim-pemilik-lain");
+          return err(409, "basis milik akun lain");
+        }
+      }
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      return json({ error: "versi sesi berubah",
+        blobVersion: nowState?.generation ?? generation }, 409);
+    }
+  }
+  await audit(env, user.id, "sync_put",
+    `v${nextVersion} ${payloadBytes}B` +
+    (counts.empty ? " kosong" : "") + (claimOwner ? " klaim" : ""));
+  return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
+    versionGuard: true });
+}
+
+// Intent pengosongan terbitan server: hanya untuk menimpa save
+// berisi yang ada dengan set kosong, terikat link+versi+hash
+// payload persis, 5 menit, sekali pakai, wajib auth segar.
+async function syncEmptyIntent(req, env, user) {
+  if (!(await rateLimit(env, `sync-empty-intent:${user.id}`, 10)))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req);
+  if (!validSyncLinkId(b?.linkId) ||
+      !Number.isInteger(b?.expectedVersion) || b.expectedVersion < 0 ||
+      typeof b?.payloadHash !== "string" || !/^[0-9a-f]{64}$/.test(b.payloadHash))
+    return err(400, "intent tidak valid");
+  if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
+  const blob = await env.DB.prepare(
+    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  if (!blob) return err(404, "belum ada sesi tersimpan");
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind === "legacy") return err(409, "sesi lama, taut ulang");
+  if (cls.linkId !== b.linkId || blob.blob_version !== b.expectedVersion)
+    return json({ error: "versi sesi berubah", blobVersion: blob.blob_version }, 409);
+  let counts;
+  try {
+    counts = syncPayloadCounts(JSON.parse(await decryptBlob(env, user, blob, cls)));
+  } catch { return err(410, "sesi tersimpan tidak terbaca, taut ulang"); }
+  if (counts.empty) return err(409, "sesi sudah kosong");
+  const token = randomToken(32);
+  const expiresAt = nowSec() + EMPTY_INTENT_TTL_SEC;
+  await env.DB.prepare(
+    "INSERT INTO sync_empty_intents(token_hash,user_id,link_id,expected_version,payload_hash,expires_at) " +
+    "VALUES(?,?,?,?,?,?)")
+    .bind(await sha256Hex(token), user.id, b.linkId, b.expectedVersion,
+      b.payloadHash, expiresAt).run();
+  await audit(env, user.id, "sync_empty_intent", `v${b.expectedVersion}`);
+  return json({ intentToken: token, expiresAt });
+}
+
+async function syncGet(env, user) {
+  if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
+  const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  if (!blob) {
+    const state = await ensureSyncState(env, user.id);
+    return json({ error: "belum ada sesi tersimpan", exists: false,
+      deletedAt: state?.deleted_at ?? null,
+      blobVersion: state?.generation ?? 0 }, 404);
+  }
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind === "legacy")
+    return err(410, "sesi lama tidak terbaca, taut ulang");
+  if (!parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY))

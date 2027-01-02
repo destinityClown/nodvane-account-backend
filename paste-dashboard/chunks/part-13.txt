@@ -1,80 +1,100 @@
-          return err(400, "orderId wajib");
-        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
-        if (!order) return err(404, "order tidak dikenal");
-        // Uang masuk tanpa fulfilment (expired dibayar telat) yang
-        // sudah di-refund manual di Lynk: tandai refunded, entitlement
-        // tidak disentuh.
-        if (order.status === "expired" ||
-            (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
-          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
-            .bind(order.id).run();
-          await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
-          return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
-        }
-        // Hanya order paid yang bisa di-refund. Refunded = idempoten.
-        if (order.status !== "paid" && order.status !== "refunded")
-          return err(409, "order belum paid");
-        const alreadyRefunded = order.status === "refunded";
-        if (!alreadyRefunded)
-          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
-            .bind(order.id).run();
-        // Entitlement dihitung ulang dari order paid tersisa:
-        // refund satu bulanan tidak mencabut bulanan lain, refund
-        // permanen jatuh kembali ke bulanan yang masih paid.
-        const paidOrders = await env.DB.prepare(
-          "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
-          "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
-        const next = recomputeEntitlement(paidOrders.results ?? paidOrders);
-        const reason = String(b?.reason ?? "refund").slice(0, 100);
-        await env.DB.prepare(
-          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
-          "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
-          "premium_until=excluded.premium_until,revoked_at=excluded.revoked_at," +
-          "revoke_reason=excluded.revoke_reason,updated_at=excluded.updated_at"
-        ).bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
-          next ? null : nowSec(), next ? null : reason, nowSec()).run();
-        if (!alreadyRefunded) await audit(env, order.user_id, "premium_revoked", order.id);
-        return json({ ok: true, alreadyRefunded,
-          ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
-      }
+// hanya menyimpan ciphertext + metadata. BUKAN end-to-end:
+// operator pemegang secret + DB teknis bisa membuka isi sesi
+// (THREAT-MODEL.md). Secret hilang/invalid: 503, plaintext tidak
+// pernah disimpan sebagai gantinya.
+//
+// Generasi monotonik per user (sync_state.generation) tidak pernah
+// reset, termasuk sesudah DELETE: expectedVersion WAJIB sama
+// dengan generasi kini (0 hanya untuk user yang belum pernah
+// sync). Setiap linkId yang pernah dihapus masuk riwayat
+// (sync_link_history) dan tidak bisa hidup lagi lewat replay,
+// berapa pun link lain yang datang sesudahnya.
+//
+// Klaim basis lokal: PUT pertama boleh membawa claimOwnerEmail
+// (email penuh pemilik basis lama, bukan tersamar). Pemeriksaan
+// "save pemilik lama masih ada" adalah syarat atomik di dalam
+// INSERT yang sama, bukan cek boolean terpisah: save pemilik yang
+// dibuat di tengah tetap menang dan PUT klaim ditolak 409
+// "basis milik akun lain". Tidak ada endpoint owner-check oracle.
+async function ensureSyncState(env, userId) {
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO sync_state(user_id,generation,deleted_at) VALUES(?," +
+      "COALESCE((SELECT blob_version FROM sync_blobs WHERE user_id=?),0)," +
+      "(SELECT deleted_at FROM sync_tombstones WHERE user_id=?))")
+      .bind(userId, userId, userId),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO sync_link_history(user_id,link_id,deleted_at) " +
+      "SELECT user_id,link_id,deleted_at FROM sync_tombstones " +
+      "WHERE user_id=? AND link_id IS NOT NULL").bind(userId),
+    // Rekonsiliasi bila blob ditulis kode lama sesudah backfill.
+    env.DB.prepare(
+      "UPDATE sync_state SET generation=MAX(generation," +
+      "COALESCE((SELECT blob_version FROM sync_blobs WHERE user_id=?),0)) " +
+      "WHERE user_id=?").bind(userId, userId),
+  ]);
+  return env.DB.prepare("SELECT generation,deleted_at FROM sync_state WHERE user_id=?")
+    .bind(userId).first();
+}
+function parseExpectedVersion(req, b) {
+  let raw = b?.expectedVersion;
+  const ifMatch = (req.headers.get("if-match") ?? "").trim()
+    .replace(/^W\//, "").replace(/^"|"$/g, "");
+  if (ifMatch) {
+    const n = Number(ifMatch);
+    if (raw !== undefined && Number(raw) !== n) return { error: true };
+    raw = n;
+  }
+  if (raw === undefined || raw === null) return { value: null };
+  if (!Number.isInteger(raw) || raw < 0 || raw > 1e9) return { error: true };
+  return { value: raw };
+}
+async function decryptBlob(env, user, blob, cls) {
+  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
+  if (!key) return null;
+  const aad = cls.aad === 3
+    ? syncAad(user.id, cls.linkId, blob.blob_version,
+        syncMetaExtra(cls.counts, user.id))
+    : cls.aad === 2 ? syncAad(user.id, cls.linkId, blob.blob_version) : null;
+  return decryptSyncPayload(key, user.id, blob.ciphertext, cls.nonce, aad);
+}
 
-      const user = await requireUser(req, env);
-      if (!user) return err(401, "belum masuk");
-      if (req.method === "GET" && path === "/me")
-        return json(mePayload(user, await entitlement(env, user.id)));
-      if (req.method === "POST" && path === "/auth/logout") {
-        const token = (req.headers.get("authorization") ?? "").slice(7);
-        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
-          .bind(nowSec(), await sha256Hex(token)).run();
-        return json({ ok: true });
-      }
-      if (req.method === "POST" && path === "/premium/checkout") return await checkout(req, env, user);
-      if (req.method === "GET" && path === "/premium/status")
-        return json(premiumStatus(await entitlement(env, user.id)));
-      const orderMatch = req.method === "GET" &&
-        path.match(/^\/premium\/orders\/([^/]+)$/);
-      if (orderMatch) {
-        // Hanya order milik sendiri; order orang lain = 404 sama
-        // seperti tidak ada (bukan oracle).
-        let orderId = orderMatch[1];
-        try { orderId = decodeURIComponent(orderId); } catch {}
-        const order = orderId.length <= 128 && await env.DB.prepare(
-          "SELECT * FROM orders WHERE id=? AND user_id=?").bind(orderId, user.id).first();
-        if (!order) return err(404, "order tidak dikenal");
-        const { status, reason } = orderStatusReason(order);
-        let finalReason = reason;
-        if (status === "pending") {
-          const last = await env.DB.prepare(
-            "SELECT result FROM payment_events WHERE order_id=? ORDER BY received_at DESC LIMIT 1")
-            .bind(order.id).first();
-          if (last?.result === "rejected") finalReason = "payment_rejected";
-        }
-        return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
-          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
-          200, NO_STORE);
-      }
-      if (req.method === "POST" && path === "/sync/owner-check") return await syncOwnerCheck(req, env, user);
-      if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
-      if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
-      if (req.method === "DELETE" && path === "/sync/session") {
-        if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))
+async function syncPut(req, env, user) {
+  // Rate limit SEBELUM parse body besar: banjir PUT tidak memaksa
+  // server membaca/mengurai payload ~1 MiB berulang kali.
+  if (!(await rateLimits(env, [
+    [`sync-put:${user.id}`, 60], [`sync-put-ip:${clientIp(req)}`, 1200]])))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
+  if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
+  const payloadErr = validateSyncPayload(b?.payload, user.id, maskEmail(user.email));
+  if (payloadErr) return err(400, payloadErr);
+  const payloadBytes = new TextEncoder().encode(b.payload).length;
+  if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
+  const expected = parseExpectedVersion(req, b);
+  if (expected.error || expected.value === null)
+    return err(400, "expectedVersion wajib");
+  // Klaim pemilik basis: email penuh saja. Tersamar (mask) bukan
+  // identitas dan ditolak; klaim atas email sendiri tidak berarti.
+  let claimOwner = null;
+  if (b?.claimOwnerEmail !== undefined && b.claimOwnerEmail !== null) {
+    claimOwner = normalizeEmail(b.claimOwnerEmail);
+    if (!claimOwner || String(b.claimOwnerEmail).includes("*"))
+      return err(400, "claimOwnerEmail tidak valid");
+    if (claimOwner === user.email) claimOwner = null;
+  }
+  const intentToken = typeof b?.emptyIntentToken === "string" &&
+    b.emptyIntentToken.length >= 16 && b.emptyIntentToken.length <= 128
+    ? b.emptyIntentToken : null;
+  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
+  if (!key) return err(503, "sync belum tersedia");
+  // Server menstempel owner dari sesi; stamp klien yang cocok
+  // ditimpa nilai server yang sama, yang tidak cocok sudah
+  // ditolak validateSyncPayload di atas.
+  const parsed = JSON.parse(b.payload);
+  const counts = syncPayloadCounts(parsed);
+  parsed.ownerAccountId = user.id;
+  parsed.ownerEmailMasked = maskEmail(user.email);
+  const stampedPayload = JSON.stringify(parsed);
+  const state = await ensureSyncState(env, user.id);
+  const generation = state?.generation ?? 0;

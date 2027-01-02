@@ -1,28 +1,29 @@
 # Chunk paste Worker nodvane-account — siap kirim browser
 
-Disiapkan 1 Jan 2027 (sync v2 otomatis). Sumber: `src/core.js` +
-`src/index.js`. digenerate `npm run build:paste`. tes backend
-40/40 PASS termasuk guard paste tidak basi. tidak ada nilai
-secret di bundle.
+Disiapkan 2 Jan 2027 (pengerasan keamanan 0.8.55). Sumber:
+`src/core.js` + `src/index.js`, digenerate `npm run build:paste`.
+Tes backend 58/58 PASS termasuk guard paste tidak basi. Tidak ada
+nilai secret di bundle.
 
-- File utuh: `worker-paste.js` — 62.995 char / 63.001 byte
-- SHA-256 utuh: `6417b1a8618ce80641692e52e0310396e290ba6aa53e0ed8a802a87d4504f3fb`
-- 13 chunk di `chunks/`. masing-masing ≤5.000 char. potong di batas baris.
-- Gabungan part-00..part-12 persis sama dengan worker-paste.js.
+- File utuh: `worker-paste.js` — 95114 char / 95124 byte
+- SHA-256 utuh: `b2adf593570f8a4484d6c851e8a0f8e9cd47b964eae5e9699359202cab91de2e`
+- 20 chunk di `chunks/`, masing-masing ≤5.000 char,
+  potong di batas baris.
+- Gabungan part-00.txt..part-19.txt persis sama dengan worker-paste.js.
 
 ## Cara paste di dashboard Cloudflare
 
 1. Workers & Pages > `nodvane-account` > Edit code.
-2. Select all (Ctrl+A). hapus isi editor.
-3. Paste berurutan part-00 sampai part-12 TANPA pemisah/jeda
+2. Select all (Ctrl+A), hapus isi editor.
+3. Paste berurutan part-00.txt sampai part-19.txt TANPA pemisah/jeda
    tambahan — tiap chunk sudah berakhir newline kecuali chunk terakhir.
    Jangan paste header/nomor chunk; isi file apa adanya.
-4. Deploy. Pastikan binding D1 `DB`. vars Google/Lynk/MAIL_FROM.
+4. Deploy. Pastikan binding D1 `DB`, vars Google/Lynk/MAIL_FROM,
    dan secret yang sudah ada tidak tertimpa/hilang sesudah deploy.
-   Secret `SYNC_ENCRYPTION_KEY` (base64 32 byte) wajib terpasang
-   sebagai secret Worker agar sync v2 jalan; tanpa itu
-   `/auth/config` sync=false dan PUT/GET /sync/session v2 503.
-5. Verifikasi: GET https://nodvane-account.yfujust.workers.dev/health ok.
+   Cron retensi harian: Settings > Triggers > Cron `17 3 * * *`
+   (paste dashboard tidak memasangnya; retensi oportunistik tetap
+   jalan tanpa cron).
+5. Verifikasi: GET https://nodvane-account.yfujust.workers.dev/health ok,
    lalu /auth/config google/email/checkout/sync sesuai konfigurasi.
 
 ## Chunk
@@ -30,15 +31,22 @@ secret di bundle.
 | File | Byte | SHA-256 |
 |---|---:|---|
 | part-00.txt | 4990 | a65e25946754aee12e5e74cb76b60284143aaa6637a00870072a785d39883c05 |
-| part-01.txt | 4967 | a69da967f5338b4403c500533900817bf75f5cda0498aa684015e85f76179d06 |
-| part-02.txt | 4987 | 2b266c78e9b764e6a98955b40faab62a7dc3e4eafc46d53087b72bea685865a1 |
-| part-03.txt | 4967 | ba8236705c272b06f4f9a9e7f4b5541b647b9f94127bc25eb958558bca4d3f82 |
-| part-04.txt | 4956 | 3a1b74fde7e762c831b19987832a6a2753331522942e4641ee9df60c69bff8aa |
-| part-05.txt | 4928 | 01cf1208aaf7e72a297a47d8b439284d527688d16f0358c820729d8bfcd9a35b |
-| part-06.txt | 4947 | 4f0a234db97678573648c6c093e9a0f1845d35019b18f07b2c1940bc77c1d0bb |
-| part-07.txt | 5002 | 2ea08604f99706de4aadfb0f1f2b2019e9d95a807a980562321ce54361df801a |
-| part-08.txt | 4931 | cee3d5b5883eae5b2015832c8ca526b1b91eaa34a529f8a71409aeb5c5340feb |
-| part-09.txt | 4952 | 3096924efa38669988bf2e3ced1b3d67638eb2fffb14aac98d5dbd52cc9a4ebb |
-| part-10.txt | 4976 | e682acdfbdb4b76136a318be04d6296ca09bf3fafc85632de816199ca8892d60 |
-| part-11.txt | 4952 | 62ae6e5b8f95ef75c030a5f9208038222a32ef402c159cf3f93e8b062a2045c5 |
-| part-12.txt | 3446 | adafb2e55f926673b1e10259078df2adad4fb29f5f8d044b94c124d77b1fe81e |
+| part-01.txt | 4971 | bc1664eb46961b30bfd88e30b5e59800c75132d3d20d4ff816b76eae06696324 |
+| part-02.txt | 4962 | 5e1d72fc3df212de71b392431a20853fb514ba3888aa860ca7fc6fb60eaff008 |
+| part-03.txt | 4990 | e876083d422c2c88ab87a4cb11c67e75d11c97f46a9a11ace91e20c02d11aed2 |
+| part-04.txt | 4951 | 50a10db286c16c66c5fe5e01042abad02ef6f451849d1e2c8711fbae012d7eb1 |
+| part-05.txt | 4788 | 24fd09bf9eaf7f265a6dc8d73fa60ff4fb17dad874f428a6f6e509bf3ddcbcd3 |
+| part-06.txt | 4935 | 12af1573bf92a46513df0c4b7bd9247a98891b578485c6cca8699403860ac8cb |
+| part-07.txt | 4953 | a494e56adc8b4a76639fcfd25f3ce110faf9ab8a286865cecece904cbb0e7f8c |
+| part-08.txt | 4975 | a32a26c98f025a69efb0b85fd34fbebb3a0317bd89244b3949f0bce5bbdb481f |
+| part-09.txt | 4994 | 262cf00185421fb5ce4d964c856f28ed36f9a1b3dd2b69a43350717a3cd0766e |
+| part-10.txt | 4959 | aff7fa6bfdc13939fed7c7aa59dfb09591076340e72cbc055ecd2f9341db30ea |
+| part-11.txt | 4969 | 2809717d3c00130e4ec71194b87355cf5913c7b17d38e603f454d13cb4de398a |
+| part-12.txt | 4957 | eb6034613afe0d48ba84058af5b1fbf4e0f38bc03d83419f8ecf51ddcb081262 |
+| part-13.txt | 4961 | 2fe6f7e0a0641a3fe1c381eb3f369413dfa824b945626495cd4ba7ca3137dba1 |
+| part-14.txt | 4962 | 24c8441dfca82725c8e00347eff1bae753c27f73a53e473d86d163fe8df41f07 |
+| part-15.txt | 4973 | b9ababcc9a539a209e081d25d56179be24e00c1a7e19fdbe9f2c7961bc187abb |
+| part-16.txt | 4958 | e14e04304127b918597b63bcbdeb13d50be8beada4f36b585bc1681bca4094e2 |
+| part-17.txt | 4947 | ac8f51d6b914c15da7214c79b5da6c21bbc5bda00b591322c9b15d949ab90ffa |
+| part-18.txt | 4983 | 45ef0b87e628df8533f7635b996a601b5a978302a54d816404495fb34e04f546 |
+| part-19.txt | 946 | d50e8bfe898c0d33e8ff4acd8f2c9b71ebecf86922ba7da51d1b59dd0beded5a |

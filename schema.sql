@@ -1,6 +1,11 @@
 -- D1 backend Akun & Premium Nodvane. Terdeploy: Worker + D1
--- nodvane-account live; /auth/config live google/email/checkout
--- masih false (1 Jan 2027), pembayaran nyata belum teruji.
+-- nodvane-account live; /auth/config live google/email/checkout/
+-- sync true (terverifikasi 1-2 Jan 2027).
+-- 0.8.55: generasi sync monotonik + riwayat tombstone, intent
+-- pengosongan, replay Google sekali pakai, kolom auth/idle sesi,
+-- versi CAS entitlement, indeks retensi. Worker juga membuat
+-- skema aditif ini sendiri secara idempoten (ensureSchema);
+-- migrations/0001-0855.sql untuk penerapan manual owner.
 -- Prinsip: server tidak menyimpan sesi Muse polos, password
 -- polos, token sesi polos, atau API key Lynk. Sesi sync v2
 -- tersimpan sebagai ciphertext AES-256-GCM server-side (secret
@@ -29,18 +34,24 @@ CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,     -- SHA-256 token acak perangkat
   user_id TEXT NOT NULL REFERENCES users(id),
   created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  revoked_at INTEGER
+  expires_at INTEGER NOT NULL,     -- absolut 30 hari
+  revoked_at INTEGER,
+  auth_at INTEGER,                 -- login/re-auth terakhir (aksi destruktif)
+  last_seen_at INTEGER             -- idle timeout 14 hari
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS email_tokens (
   token_hash TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id),
   purpose TEXT NOT NULL,           -- 'verify' | 'reset'
   expires_at INTEGER NOT NULL,
-  used_at INTEGER
+  used_at INTEGER,
+  created_at INTEGER               -- cooldown terbit ulang anti-bombardir
 );
+CREATE INDEX IF NOT EXISTS idx_email_tokens_user ON email_tokens(user_id,purpose);
+CREATE INDEX IF NOT EXISTS idx_email_tokens_expires ON email_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS entitlements (
   user_id TEXT PRIMARY KEY REFERENCES users(id),
@@ -48,7 +59,8 @@ CREATE TABLE IF NOT EXISTS entitlements (
   premium_until INTEGER,           -- null = permanen
   revoked_at INTEGER,
   revoke_reason TEXT,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  version INTEGER NOT NULL DEFAULT 0  -- CAS refund bersamaan
 );
 
 CREATE TABLE IF NOT EXISTS orders (
@@ -62,6 +74,7 @@ CREATE TABLE IF NOT EXISTS orders (
   paid_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status,created_at);
 -- Satu pending per user+plan: race checkout tidak membuat dua link payable.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_one_pending ON orders(user_id, plan) WHERE status='pending';
 
@@ -73,11 +86,13 @@ CREATE TABLE IF NOT EXISTS payment_events (
   result TEXT NOT NULL,            -- applied|duplicate|rejected
   received_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_payment_events_order ON payment_events(order_id,received_at);
 
 -- Blob sync sesi Muse v2: ciphertext AES-256-GCM server-side.
--- Metadata {v:2,cipher,linkId,nonce}; tanpa passphrase. Baris
--- legacy v1 (metadata kdf/passphrase) tidak dibaca/ditimpa:
--- GET 410, PUT 409, sampai DELETE eksplisit lalu taut ulang.
+-- Metadata {v:2,cipher,linkId,nonce,aad:3,accounts,externalAgents,
+-- profile,empty} terikat AAD; tanpa passphrase. Baris legacy v1
+-- (metadata kdf/passphrase) tidak dibaca/ditimpa: GET 410,
+-- PUT 409, sampai DELETE eksplisit lalu taut ulang.
 CREATE TABLE IF NOT EXISTS sync_blobs (
   user_id TEXT PRIMARY KEY REFERENCES users(id),
   ciphertext TEXT NOT NULL,        -- base64url AES-256-GCM, payload maks ~384 KiB
@@ -86,24 +101,59 @@ CREATE TABLE IF NOT EXISTS sync_blobs (
   updated_at INTEGER NOT NULL
 );
 
--- Bukti hapus: baris blob hilang dari DB hidup; tombstone ini yang
--- dijawab endpoint status sesudah DELETE. Cadangan D1 Time Travel
--- kedaluwarsa sendiri (free 7 hari), dinyatakan ke pengguna.
--- link_id = tautan yang dihapus: PUT linkId lama sesudah DELETE
--- ditolak (anti-resurrection replay), taut ulang wajib linkId baru.
--- Migrasi DB lama: ALTER TABLE sync_tombstones ADD COLUMN link_id TEXT;
+-- Bukti hapus lama (satu slot): hanya sumber backfill migrasi
+-- 0.8.55, tidak lagi ditulis/dibaca jalur utama.
 CREATE TABLE IF NOT EXISTS sync_tombstones (
   user_id TEXT PRIMARY KEY,
   deleted_at INTEGER NOT NULL,
   link_id TEXT
 );
 
+-- Generasi sync monotonik per user: naik tiap PUT/DELETE, tidak
+-- pernah reset. expectedVersion wajib sama dengan generasi kini.
+CREATE TABLE IF NOT EXISTS sync_state (
+  user_id TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL DEFAULT 0,
+  deleted_at INTEGER
+);
+
+-- Riwayat tombstone: SEMUA linkId yang pernah dihapus user ini.
+-- Replay PUT link lama ditolak selamanya, bukan hanya link
+-- terakhir. Tidak ikut retensi.
+CREATE TABLE IF NOT EXISTS sync_link_history (
+  user_id TEXT NOT NULL,
+  link_id TEXT NOT NULL,
+  deleted_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, link_id)
+);
+
+-- Intent pengosongan save berisi, terbitan server, sekali pakai,
+-- terikat user+link+versi+hash payload.
+CREATE TABLE IF NOT EXISTS sync_empty_intents (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  link_id TEXT NOT NULL,
+  expected_version INTEGER NOT NULL,
+  payload_hash TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_empty_intents_user ON sync_empty_intents(user_id,expires_at);
+
+-- ID token Google sekali pakai (hash saja, kedaluwarsa = exp token).
+CREATE TABLE IF NOT EXISTS google_token_replays (
+  token_hash TEXT PRIMARY KEY,
+  expires_at INTEGER NOT NULL
+);
+
+-- Bucket = hash SHA-256 terpotong; email/IP tidak plaintext.
 CREATE TABLE IF NOT EXISTS rate_limits (
   bucket TEXT NOT NULL,
   window_start INTEGER NOT NULL,
   count INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (bucket, window_start)
 );
+CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start);
 
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,3 +163,4 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);

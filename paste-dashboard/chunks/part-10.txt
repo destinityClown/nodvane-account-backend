@@ -1,94 +1,105 @@
-    return reply("rejected_race", err(422, "order tidak lagi pending"));
-  }
-  await audit(env, order.user_id,
-    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
-    // Aktivasi lewat gerbang tes Rp1 ditandai di audit supaya
-    // tidak tertukar pembayaran harga normal.
-    amount < order.price_idr ? `${order.plan} lynk-test-min` : order.plan);
-  return reply("applied", json({ ok: true,
-    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
-}
-
-// Sync sesi otomatis v2 (keputusan Limes 1 Jan 2027): multi-akun,
-// tanpa tombol, tanpa passphrase. Per akun Nodvane hanya status
-// Gratis/Premium + satu sesi Muse tertaut (linkId). Server
-// mengenkripsi payload AES-256-GCM (secret SYNC_ENCRYPTION_KEY,
-// AAD user_id) dan hanya menyimpan ciphertext + metadata
-// {v:2,cipher,linkId,nonce}. BUKAN end-to-end: operator pemegang
-// secret + DB teknis bisa membuka isi sesi (THREAT-MODEL.md).
-// Aturan tautan: akun kosong PUT pertama simpan v1; linkId sama
-// update + version naik; linkId beda 409 blob utuh; blob legacy
-// passphrase 409 sampai DELETE eksplisit. Secret hilang/invalid:
-// 503, plaintext tidak pernah disimpan sebagai gantinya.
-// expectedVersion (body) / If-Match (header): penjaga anti-rollback
-// replay. Client baru wajib mengirim versi blob terakhir yang ia
-// lihat (dari GET/PUT sebelumnya; 0 = belum ada blob); mismatch
-// 409 dan blob utuh, payload lama tidak menimpa versi baru.
-// TRANSISI jujur: app 0.8.27 terbit belum mengirimnya, jadi field
-// absen masih diterima mode legacy last-write-wins (tercatat audit
-// legacy-no-version) supaya sync otomatis app lama tidak rusak
-// total. Penegakan penuh berlaku begitu app mengirim expectedVersion;
-// selama transisi replay oleh pemegang token sah app lama masih
-// mungkin (risiko token curian memang di luar penjaga ini).
-function parseExpectedVersion(req, b) {
-  let raw = b?.expectedVersion;
-  const ifMatch = (req.headers.get("if-match") ?? "").trim()
-    .replace(/^W\//, "").replace(/^"|"$/g, "");
-  if (ifMatch) {
-    const n = Number(ifMatch);
-    if (raw !== undefined && Number(raw) !== n) return { error: true };
-    raw = n;
-  }
-  if (raw === undefined || raw === null) return { value: null };
-  if (!Number.isInteger(raw) || raw < 0 || raw > 1e9) return { error: true };
-  return { value: raw };
-}
-
-async function syncPut(req, env, user) {
-  // Rate limit SEBELUM parse body besar: banjir PUT tidak memaksa
-  // server membaca/mengurai payload ~1 MiB berulang kali.
-  if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
-  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
-  if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
-  const payloadErr = validateSyncPayload(b?.payload, user.id);
-  if (payloadErr) return err(400, payloadErr);
-  const payloadBytes = new TextEncoder().encode(b.payload).length;
-  if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
-  const expected = parseExpectedVersion(req, b);
-  if (expected.error) return err(400, "expectedVersion tidak valid");
-  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
-  // CAS versi atomik di SQL (blob_version=excluded-1) sekaligus
-  // mengikat AAD user+link+versi tulisan ini. Mode legacy yang
-  // kalah race link sama mencoba lagi dengan versi segar;
-  // mode expectedVersion kalah race = 409, bukan retry diam-diam.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const existing = await env.DB.prepare(
-      "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
-      .bind(user.id).first();
-    if (existing) {
-      const cls = classifySyncMetadata(existing.metadata);
-      if (cls.kind === "legacy") {
-        await audit(env, user.id, "sync_put_conflict", "legacy");
-        return err(409, "sesi lama, taut ulang");
-      }
-      if (cls.linkId !== b.linkId) {
-        await audit(env, user.id, "sync_put_conflict", "link-beda");
-        return err(409, "sesi sudah tertaut");
-      }
-    } else {
-      // Tombstone menahan resurrection: linkId yang sudah dihapus
-      // eksplisit tidak hidup lagi lewat replay PUT lama; taut
-      // ulang hanya linkId baru.
-      const tomb = await env.DB.prepare(
-        "SELECT link_id FROM sync_tombstones WHERE user_id=?").bind(user.id).first();
-      if (tomb?.link_id && tomb.link_id === b.linkId) {
-        await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
-        return err(409, "sesi sudah dihapus, taut ulang");
+        // Race buat akun email sama: pakai baris pemenang.
+        user = await env.DB.prepare(
+          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+        if (!user) throw new HttpError(500, "kesalahan server");
+        if (!user.email_verified_at) {
+          await env.DB.prepare(
+            "UPDATE users SET email_verified_at=?,password_hash=NULL WHERE id=?")
+            .bind(nowSec(), user.id).run();
+          user.email_verified_at = nowSec();
+        }
       }
     }
-    const currentVersion = existing?.blob_version ?? 0;
-    // P0 Alger: save kosong otomatis tidak menimpa save berisi.
-    // Pengosongan hanya explicitEmpty (set kosong akun kedua /
-    // purge) atau DELETE Hapus tautan eksplisit.
-    if (existing && b.explicitEmpty !== true) {
-      let incomingAccounts = null;
+    try {
+      await env.DB.prepare(
+        "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
+      ).bind(payload.sub, user.id, nowSec()).run();
+    } catch {
+      // Race taut identity: subjek sudah tertaut; login sebagai
+      // pemilik tautan itu (identity adalah kunci, bukan email).
+      ident = await findIdent();
+      if (!ident) throw new HttpError(500, "kesalahan server");
+      if (ident.user_id !== user.id) {
+        user = await env.DB.prepare(
+          "SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
+          .bind(ident.user_id).first();
+        if (!user) return err(401, "akun tidak aktif");
+      }
+    }
+  }
+  const token = await createSession(env, user.id);
+  await audit(env, user.id, "login_google");
+  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+}
+
+async function checkout(req, env, user) {
+  const b = await bodyJson(req);
+  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
+  if (!plan) return err(400, "plan tidak dikenal");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const base = planConfig(env, plan.id).url;
+  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
+  // memblokir plan yang sudah siap. planConfig sudah mewajibkan
+  // host Lynk resmi.
+  if (!planCheckoutReady(env, plan.id) || !base)
+    return err(501, "pembayaran belum dikonfigurasi");
+  const checkoutUrl = (orderId) => {
+    const url = new URL(base);
+    url.searchParams.set("utm_source", "nodvane");
+    url.searchParams.set("utm_content", orderId);
+    return url.toString();
+  };
+  const currentEnt = await entitlement(env, user.id);
+  // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
+  if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
+    return err(409, "Premium permanen sudah aktif");
+  // Order pending segar plan ini dipakai ulang, bukan order kedua
+  // yang bisa ikut terbayar (dobel bayar). Pending kedaluwarsa /
+  // harga snapshot beda ditutup, order baru dibuat.
+  const pending = await env.DB.prepare(
+    "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+    "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+  if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
+      pending.price_idr === plan.priceIdr) {
+    return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
+      checkoutUrl: checkoutUrl(pending.id), reused: true });
+  }
+  if (pending) await env.DB.prepare(
+    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+    .bind(pending.id).run();
+  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
+  const orderId = randomToken(18);
+  try {
+    await env.DB.prepare(
+      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
+    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+  } catch {
+    // Race dua checkout bersamaan: unique pending menang satu,
+    // yang kalah memakai order pemenang, bukan order kedua.
+    const winner = await env.DB.prepare(
+      "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+      "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+    if (!winner) throw new HttpError(500, "checkout gagal");
+    return json({ orderId: winner.id, plan: plan.id, priceIdr: winner.price_idr,
+      checkoutUrl: checkoutUrl(winner.id), reused: true });
+  }
+  await audit(env, user.id, "checkout_create", plan.id);
+  return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr,
+    checkoutUrl: checkoutUrl(orderId) });
+}
+
+// Body webhook dibaca longgar: JSON, form-urlencoded, atau kosong,
+// tetap dengan cap streaming. Ping Test URL Lynk tidak membawa
+// signature; ping dikenali dari event test ATAU ketiadaan total
+// field pembayaran + signature, dan tidak mengubah apa pun.
+// Event pembayaran wajib signature v2 (HMAC raw body); v1 mati.
+async function webhookBody(req) {
+  const text = await readBodyCapped(req, WEBHOOK_BODY_MAX_BYTES);
+  const meta = { bodyChars: text.length, parse: "empty" };
+  if (!text.trim()) return { body: {}, meta, raw: text };
+  try {
+    const v = JSON.parse(text);
+    meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
+    return { body: v && typeof v === "object" ? v : {}, meta, raw: text };
+  } catch {
+    meta.parse = "form";

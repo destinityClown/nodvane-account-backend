@@ -19,8 +19,22 @@ dipasang owner sebagai secret Worker sebelum sync bisa dipakai
 - [ ] Email transaksional hidup (RESEND_API_KEY + MAIL_FROM);
       verifikasi + reset uji nyata.
 - [x] D1 dibuat owner, schema diterapkan, database_id diisi.
-- [x] LYNK_MERCHANT_KEY secret owner. RESEND_API_KEY + ADMIN_TOKEN
-      belum terkonfirmasi; nilai tidak lewat chat/repo.
+- [x] LYNK_MERCHANT_KEY + BREVO_API_KEY + SYNC_ENCRYPTION_KEY
+      secret owner (nama saja terverifikasi wrangler 2 Jan 2027).
+      ADMIN_TOKEN TIDAK terpasang di versi live: refund manual
+      belum bisa dipakai sampai owner memasangnya. Nilai tidak
+      lewat chat/repo.
+- [x] Binding live tanpa ALLOW_DEV_TOKENS dan tanpa
+      LYNK_TEST_MIN_AMOUNT_IDR (nama saja, versi aktif 2 Jan 2027;
+      versi lama 1 Jan sempat memuat test-min, sudah tercabut).
+      Kode 0.8.55 tidak membaca kedua flag itu sama sekali.
+- [ ] Deploy 0.8.55: terapkan migrations/0001-0855.sql (aditif
+      idempoten; worker juga ensureSchema sendiri), paste/deploy
+      worker, pastikan cron retensi terpasang, lalu uji kontrak
+      klien baru (expectedVersion generasi, klaim PUT, intent
+      kosong, verify set-password, reauth destruktif) di HP.
+      Klien lama tanpa expectedVersion/owner-check akan pending
+      fail-closed, bukan bocor.
 - [ ] SYNC_ENCRYPTION_KEY (base64 32 byte) terpasang sebagai
       secret Worker oleh owner + cadangan secret disimpan owner
       di luar repo. Secret hilang/berganti = sesi tersimpan

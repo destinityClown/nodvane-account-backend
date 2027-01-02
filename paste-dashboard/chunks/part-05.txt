@@ -1,97 +1,95 @@
-  const auth = req.headers.get("authorization") ?? "";
-  if (!auth.startsWith("Bearer ")) return null;
-  const row = await env.DB.prepare(
-    "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id " +
-    "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.deleted_at IS NULL"
-  ).bind(await sha256Hex(auth.slice(7)), nowSec()).first();
-  return row ?? null;
+    headers: { "content-type": "application/json",
+      "cache-control": "no-store", ...headers } });
+const err = (status, code) => json({ error: code }, status);
+const reauthErr = () =>
+  json({ error: "perlu masuk ulang", code: "reauth_required" }, 401);
+const NO_STORE = { "cache-control": "no-store" };
+class HttpError extends Error {
+  constructor(status, code) { super(code); this.status = status; this.code = code; }
 }
-async function entitlement(env, userId) {
-  return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
+const validNewPassword = (v) => typeof v === "string" &&
+  v.length >= PASSWORD_MIN_LENGTH && v.length <= PASSWORD_MAX_LENGTH;
+const changesOf = (res) => res?.meta?.changes ?? 0;
+
+// Aplikasi Tauri Android memanggil API lintas origin dari WebView.
+// Tanpa CORS, fetch JSON + Authorization gagal sebelum handler dan
+// aplikasi salah melaporkannya sebagai tidak ada koneksi. Hanya
+// origin WebView aplikasi sendiri yang diizinkan; webhook Lynk dan
+// pemanggil server-ke-server tidak membutuhkan CORS.
+const APP_ORIGINS = new Set([
+  "https://tauri.localhost",
+  "http://tauri.localhost",
+  "tauri://localhost",
+]);
+function withCors(req, res) {
+  const origin = req.headers.get("origin") ?? "";
+  if (!APP_ORIGINS.has(origin)) return res;
+  const headers = new Headers(res.headers);
+  headers.set("access-control-allow-origin", origin);
+  headers.set("vary", "Origin");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
-function mePayload(user, ent) {
-  return { accountId: user.id, email: user.email, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
-    ...premiumStatus(ent) };
+function corsPreflight(req) {
+  const origin = req.headers.get("origin") ?? "";
+  if (!APP_ORIGINS.has(origin)) return err(403, "origin ditolak");
+  return new Response(null, { status: 204, headers: {
+    "access-control-allow-origin": origin,
+    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "access-control-allow-headers": "authorization, content-type, if-match",
+    "access-control-max-age": "86400",
+    "vary": "Origin, Access-Control-Request-Headers",
+  } });
+}
+function planConfig(env, planId) {
+  // Nilai dashboard di-trim; URL wajib host Lynk resmi https;
+  // URL/block kedua plan sama persis = salah paste, tidak siap.
+  const rawUrl = planId === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
+  const rawBlock = planId === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  const block = typeof rawBlock === "string" ? rawBlock.trim() : "";
+  let valid = Boolean(env.LYNK_MERCHANT_KEY && url && block) &&
+    isAllowedCheckoutUrl(url);
+  const otherUrl = String(planId === "monthly" ? env.LYNK_CHECKOUT_URL_PERMANENT ?? "" : env.LYNK_CHECKOUT_URL_MONTHLY ?? "").trim();
+  const otherBlock = String(planId === "monthly" ? env.LYNK_BLOCK_PERMANENT ?? "" : env.LYNK_BLOCK_MONTHLY ?? "").trim();
+  if ((url && url === otherUrl) || (block && block === otherBlock)) valid = false;
+  return { ready: valid, url, block };
+}
+function authConfig(env) {
+  // Per plan: satu plan siap tidak menunggu plan lain. googleClientId
+  // publik (bukan secret) supaya aplikasi bisa memulai login Google;
+  // null bila belum dikonfigurasi owner.
+  const checkoutMonthly = planConfig(env, "monthly").ready;
+  const checkoutPermanent = planConfig(env, "permanent").ready;
+  const googleClientId = typeof env.GOOGLE_CLIENT_ID === "string" &&
+    env.GOOGLE_CLIENT_ID.trim() ? env.GOOGLE_CLIENT_ID.trim() : null;
+  return {
+    google: Boolean(googleClientId),
+    googleClientId,
+    email: Boolean(env.MAIL_FROM && (env.RESEND_API_KEY || env.BREVO_API_KEY)),
+    checkoutMonthly,
+    checkoutPermanent,
+    checkout: checkoutMonthly || checkoutPermanent,
+    // Sync sesi otomatis hanya siap bila secret enkripsi server
+    // terpasang valid 32 byte; tanpa itu PUT/GET v2 menjawab 503.
+    sync: Boolean(parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY)),
+  };
+}
+function planCheckoutReady(env, planId) {
+  const c = authConfig(env);
+  return planId === "monthly" ? c.checkoutMonthly : c.checkoutPermanent;
 }
 
-// Email transaksional: Resend (domain terverifikasi) atau Brevo
-// (single sender terverifikasi, tanpa domain sendiri). Hanya bila
-// secret owner terisi; tanpa itu token tidak bocor ke respons
-// (kecuali ALLOW_DEV_TOKENS=1 di uji lokal, jangan di produksi).
-function parseMailFrom(value) {
-  const m = /^\s*(.*?)\s*<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/.exec(value ?? "");
-  if (m) return { name: m[1] || "Nodvane", email: m[2] };
-  const bare = String(value ?? "").trim();
-  return /^[^<>\s]+@[^<>\s]+$/.test(bare) ? { name: "Nodvane", email: bare } : null;
-}
-async function sendEmailToken(env, email, purpose, token) {
-  if (env.ALLOW_DEV_TOKENS === "1") return { devToken: token };
-  if (!env.MAIL_FROM || (!env.RESEND_API_KEY && !env.BREVO_API_KEY)) return null;
-  const subject = purpose === "verify" ? "Verifikasi email Nodvane" : "Reset password Nodvane";
-  const text = `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.`;
-  try {
-    if (env.BREVO_API_KEY) {
-      const sender = parseMailFrom(env.MAIL_FROM);
-      if (!sender) return { failed: true };
-      const res = await fetchWithTimeout(env, "https://api.brevo.com/v3/smtp/email", {
-        method: "POST",
-        headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json",
-          accept: "application/json" },
-        body: JSON.stringify({ sender, to: [{ email }], subject, textContent: text }),
-      });
-      return res.ok ? {} : { failed: true };
-    }
-    const res = await fetchWithTimeout(env, "https://api.resend.com/emails", {
-      method: "POST",
-      headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject, text }),
-    });
-    return res.ok ? {} : { failed: true };
-  } catch { return { failed: true }; }
-}
-async function issueEmailToken(env, user, purpose) {
-  // Token baru membatalkan token lama tujuan sama: kode lama di
-  // email sebelumnya tidak boleh tetap hidup.
-  await env.DB.prepare(
-    "UPDATE email_tokens SET used_at=? WHERE user_id=? AND purpose=? AND used_at IS NULL"
-  ).bind(nowSec(), user.id, purpose).run();
-  const token = randomToken(24);
-  await env.DB.prepare(
-    "INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)"
-  ).bind(await sha256Hex(token), user.id, purpose, nowSec() + 3600).run();
-  return sendEmailToken(env, user.email, purpose, token);
-}
-function emailDelivery(env, sent) {
-  if (sent?.devToken || (sent && !sent.failed)) return "queued";
-  return authConfig(env).email ? "failed" : "not_configured";
-}
-
-async function register(req, env) {
-  const b = await bodyJson(req);
-  const email = normalizeEmail(b?.email);
-  if (!email || !validNewPassword(b?.password))
-    return err(400, "email/password tidak valid");
-  if (!(await rateLimit(env, `register:${email}`, 5))) return err(429, "terlalu sering");
-  // Jangan membuat akun yang tidak akan pernah bisa diverifikasi.
-  if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
-    return err(501, "email belum dikonfigurasi");
-  const existing = await env.DB.prepare(
-    "SELECT id,email,email_verified_at FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-  if (existing && !existing.email_verified_at) {
-    // Pre-hijack: siapa pun bisa mendaftar ulang email orang lain
-    // sebelum pemilik memverifikasi. Password TIDAK boleh ditimpa;
-    // hanya kode verifikasi baru dikirim ke pemilik email. Pemilik
-    // yang lupa password awal: verifikasi dulu, lalu request-reset.
-    const sent = await issueEmailToken(env, existing, "verify");
-    return json({ ok: true, emailDelivery: emailDelivery(env, sent),
-      ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
-  }
-  // Jawaban sama untuk email terverifikasi: jangan jadi oracle akun.
-  if (existing) return json({ ok: true, emailDelivery: "queued" }, 202);
-  const user = { id: randomId(), email };
-  await env.DB.prepare(
-    "INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)"
-  ).bind(user.id, email, await hashPassword(b.password), nowSec()).run();
-  const sent = await issueEmailToken(env, user, "verify");
-  await audit(env, user.id, "register");
-  return json({ ok: true, emailDelivery: emailDelivery(env, sent),
+// --- Skema aditif idempoten ---
+// Tabel/kolom/indeks baru dibuat bila belum ada; aman dijalankan
+// berulang dan tidak mengubah data lama. Urutan deploy tidak lagi
+// kritis: kode baru di atas DB lama memigrasi dirinya, migrasi
+// manual (migrations/) tetap disediakan untuk owner.
+let schemaReadyPromise = null;
+function ensureSchema(env) {
+  let pending = schemaReadyPromise;
+  if (!pending) {
+    pending = (async () => {
+      const ddl = [
+        "CREATE TABLE IF NOT EXISTS sync_tombstones(user_id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL,link_id TEXT)",
+        "CREATE TABLE IF NOT EXISTS sync_state(user_id TEXT PRIMARY KEY,generation INTEGER NOT NULL DEFAULT 0,deleted_at INTEGER)",
+        "CREATE TABLE IF NOT EXISTS sync_link_history(user_id TEXT NOT NULL,link_id TEXT NOT NULL,deleted_at INTEGER NOT NULL,PRIMARY KEY(user_id,link_id))",

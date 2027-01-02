@@ -147,13 +147,6 @@ export function orderStatusReason(order, at = nowSec()) {
     reason: Object.hasOwn(reasons, order.status) ? reasons[order.status] : "unknown" };
 }
 
-// Tanda tangan webhook Lynk v1 (deprecated, FAQ Open API Lynk.id):
-// sha256_hex(str(grandTotal) + str(refId) + str(message_id) + MerchantKey)
-// grandTotal = data.message_data.totals.grandTotal.
-export async function lynkSignature(grandTotal, refId, messageId, merchantKey) {
-  const total = Number.isInteger(Number(grandTotal)) ? String(Number(grandTotal)) : String(grandTotal);
-  return sha256Hex(`${total}${refId}${messageId}${merchantKey}`);
-}
 
 // Tanda tangan webhook Lynk v2 (resmi, api.lynk.id/docs):
 // lowercase hex HMAC-SHA256(key=MerchantKey,
@@ -180,8 +173,8 @@ export async function verifyLynkSignatureV2(
 // webhook uji nyata; parser menerima varian field FAQ resmi plus
 // JSON-string bersarang (data/message_data/items/utm_params sebagai
 // string). Pelonggaran ekstraksi aman: aktivasi tetap wajib
-// signature Merchant Key atas grandTotal+refId+message_id hasil
-// ekstraksi, jadi field salah tebak hanya berujung 401.
+// signature v2 HMAC atas raw body persis, jadi field salah tebak
+// hanya berujung penolakan, bukan aktivasi.
 function asObject(v) {
   if (v && typeof v === "object") return v;
   if (typeof v === "string" && v.trim()) {
@@ -238,7 +231,7 @@ export function parseLynkWebhook(body) {
     blockId: first.uuid ?? first.block_id ?? first.blockId ?? null,
     blockIds: [...new Set([
       first.uuid, first.block_id, first.blockId, first.slug,
-      first.block_slug, first.id, first.product_id, first.productId,
+      first.block_slug,
       asObject(first.block).id, asObject(first.block).slug,
       asObject(first.block).uuid,
     ].filter((v) => v != null && String(v).trim() !== "")
@@ -274,14 +267,18 @@ export function safeEventName(v) {
 // Nodvane ini. Update hanya boleh dari linkId yang sama; linkId
 // beda ditolak 409 supaya set lokal lain tidak menimpa sesi
 // tersimpan. Mengganti tautan wajib DELETE eksplisit dulu.
-export const SYNC_LINK_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
+// linkId bukan rahasia, tapi format lemah/tertebak ditolak:
+// UUID kanonis (yang dibuat aplikasi) atau token base64url
+// minimal 32 karakter.
+export const SYNC_LINK_ID_RE =
+  /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9_-]{32,128})$/;
 export function validSyncLinkId(v) {
   return typeof v === "string" && SYNC_LINK_ID_RE.test(v);
 }
 // Payload wajib string JSON objek (bukan array/skalar/kosong).
 // Mengembalikan pesan error, atau null bila valid. Ukuran dicek
 // terpisah sebagai 413 di handler.
-export function validateSyncPayload(payload, ownerAccountId = null) {
+export function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMasked = null) {
   if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
   let parsed;
   try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
@@ -290,13 +287,58 @@ export function validateSyncPayload(payload, ownerAccountId = null) {
   if (!Array.isArray(parsed.accounts)) return "payload sesi tidak valid";
   if (parsed.externalAgents !== undefined && !Array.isArray(parsed.externalAgents))
     return "payload sesi tidak valid";
+  if (parsed.accountCookies !== undefined &&
+      (!parsed.accountCookies || typeof parsed.accountCookies !== "object" ||
+       Array.isArray(parsed.accountCookies)))
+    return "payload sesi tidak valid";
+  if (parsed.profile !== undefined &&
+      (!parsed.profile || typeof parsed.profile !== "object" ||
+       Array.isArray(parsed.profile)))
+    return "payload sesi tidak valid";
+  if (parsed.profileReset !== undefined && typeof parsed.profileReset !== "boolean")
+    return "payload sesi tidak valid";
   if ("groupChats" in parsed || "directChats" in parsed || "activityTasks" in parsed)
     return "payload sesi tidak valid";
+  // Stamp owner buatan klien tidak dipercaya: bila hadir wajib
+  // cocok persis sesi login; server menimpa stamp-nya sendiri.
   if (parsed.ownerAccountId !== undefined &&
       (typeof parsed.ownerAccountId !== "string" ||
        (ownerAccountId && parsed.ownerAccountId !== ownerAccountId)))
     return "payload bukan milik akun ini";
+  if (parsed.ownerEmailMasked !== undefined &&
+      (typeof parsed.ownerEmailMasked !== "string" ||
+       (ownerEmailMasked && parsed.ownerEmailMasked !== ownerEmailMasked)))
+    return "payload bukan milik akun ini";
   return null;
+}
+const meaningful = (v) => {
+  if (v === null || v === undefined || v === "" || v === false) return false;
+  if (Array.isArray(v)) return v.length > 0;
+  if (typeof v === "object") return Object.keys(v).length > 0;
+  return true;
+};
+const SYNC_KNOWN_KEYS = new Set(["schemaVersion", "exportedAtMs", "sourcePlatform",
+  "accounts", "externalAgents", "accountCookies", "profile", "profileReset",
+  "ownerAccountId", "ownerEmailMasked"]);
+// "Kosong" menyeluruh: sesi Muse + agent eksternal + cookie +
+// profil berharga + kunci tak dikenal berisi. Set kosong akun
+// kedua (accounts/externalAgents [], profile {}, profileReset)
+// adalah satu-satunya bentuk kosong yang sah.
+export function syncPayloadCounts(parsed) {
+  const profile = parsed?.profile && typeof parsed.profile === "object" &&
+    !Array.isArray(parsed.profile) ? parsed.profile : {};
+  const hasProfile = Object.values(profile).some(meaningful);
+  const cookies = parsed?.accountCookies && typeof parsed.accountCookies === "object"
+    ? Object.keys(parsed.accountCookies).length : 0;
+  const unknown = parsed && typeof parsed === "object"
+    ? Object.entries(parsed).some(([k, v]) => !SYNC_KNOWN_KEYS.has(k) && meaningful(v))
+    : false;
+  const accounts = Array.isArray(parsed?.accounts) ? parsed.accounts.length : 0;
+  const externalAgents = Array.isArray(parsed?.externalAgents)
+    ? parsed.externalAgents.length : 0;
+  return { accounts, externalAgents, hasProfile,
+    empty: accounts === 0 && externalAgents === 0 && cookies === 0 &&
+      !hasProfile && !unknown };
 }
 // Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
 // 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
@@ -314,13 +356,20 @@ async function syncCryptoKey(keyBytes, usage) {
   return crypto.subtle.importKey("raw", keyBytes,
     { name: "AES-GCM" }, false, [usage]);
 }
-// AAD tulisan baru (metadata aad:2) = user_id + linkId +
-// blob_version: ciphertext tidak bisa dipindah antar user,
-// antar tautan, atau di-rollback ke versi lain dengan metadata
-// ditukar. Blob lama (tanpa aad) AAD-nya user_id saja; tetap
-// bisa dibaca lalu termigrasi ke aad:2 pada PUT berikutnya.
-export function syncAad(userId, linkId, blobVersion) {
-  return `nodvane-sync-v2\n${userId}\n${linkId}\n${blobVersion}`;
+// AAD tulisan baru (metadata aad:3) = user_id + linkId +
+// blob_version + metadata hitungan/kosong/profil + owner:
+// ciphertext tidak bisa dipindah antar user/tautan, di-rollback,
+// atau metadata hitungannya diubah untuk meloloskan PUT kosong.
+// Blob aad:2 (user+link+versi) dan blob lama tanpa aad (user_id
+// saja) tetap bisa dibaca, termigrasi ke aad:3 pada PUT berikut.
+export function syncAad(userId, linkId, blobVersion, metaExtra = "") {
+  return metaExtra
+    ? `nodvane-sync-v3\n${userId}\n${linkId}\n${blobVersion}\n${metaExtra}`
+    : `nodvane-sync-v2\n${userId}\n${linkId}\n${blobVersion}`;
+}
+export function syncMetaExtra(counts, ownerAccountId) {
+  return `${counts.accounts},${counts.externalAgents},` +
+    `${counts.hasProfile ? 1 : 0},${counts.empty ? 1 : 0},${ownerAccountId}`;
 }
 export async function encryptSyncPayload(keyBytes, userId, payload, aad = null) {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -351,8 +400,62 @@ export function classifySyncMetadata(metadataText) {
       validSyncLinkId(meta.linkId) &&
       typeof meta.nonce === "string" && meta.nonce.length >= 16 &&
       meta.nonce.length <= 64 &&
-      (meta.aad === undefined || meta.aad === 2))
+      (meta.aad === undefined || meta.aad === 2 ||
+       (meta.aad === 3 && Number.isInteger(meta.accounts) && meta.accounts >= 0 &&
+        Number.isInteger(meta.externalAgents) && meta.externalAgents >= 0 &&
+        typeof meta.profile === "boolean" && typeof meta.empty === "boolean")))
     return { kind: "v2", linkId: meta.linkId, nonce: meta.nonce,
-      aad: meta.aad === 2 ? 2 : 1 };
+      aad: meta.aad === 3 ? 3 : meta.aad === 2 ? 2 : 1,
+      counts: meta.aad === 3 ? { accounts: meta.accounts,
+        externalAgents: meta.externalAgents, hasProfile: meta.profile,
+        empty: meta.empty } : null };
   return { kind: "legacy" };
+}
+
+// Hash dummy format sah untuk menyamakan waktu PBKDF2 login
+// email tak dikenal / akun tanpa password (anti enumerasi timing).
+export const DUMMY_PASSWORD_HASH =
+  "pbkdf2-sha256$100000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+// Checkout hanya host Lynk resmi https tanpa kredensial/port
+// aneh: konfigurasi server yang salah/terkompromi tidak boleh
+// mengarahkan pengguna ke phishing.
+export function isAllowedCheckoutUrl(value) {
+  try {
+    const u = new URL(String(value ?? ""));
+    return u.protocol === "https:" && !u.username && !u.password &&
+      (!u.port || u.port === "443") &&
+      (u.hostname === "lynk.id" || u.hostname === "www.lynk.id");
+  } catch { return false; }
+}
+
+// Validasi klaim ID token Google (murni, sebelum verifikasi
+// tanda tangan). header/payload null/array/salar ditolak rapi,
+// bukan crash. nonce: bila salah satu pihak menyebut nonce,
+// keduanya wajib ada dan cocok persis.
+export function validateGoogleClaims(header, payload, clientId, at = nowSec(), nonce = null) {
+  const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (!plain(header) || !plain(payload)) return false;
+  if (header.alg !== "RS256" || typeof header.kid !== "string" ||
+      !header.kid || header.kid.length > 128) return false;
+  if (header.typ !== undefined && header.typ !== "JWT") return false;
+  if (payload.aud !== clientId) return false;
+  if (!["accounts.google.com", "https://accounts.google.com"].includes(payload.iss))
+    return false;
+  if (!Number.isFinite(payload.exp) || payload.exp <= at) return false;
+  if (!Number.isFinite(payload.iat) || payload.iat > at + 300 ||
+      payload.iat < at - 3600) return false;
+  if (payload.nbf !== undefined &&
+      (!Number.isFinite(payload.nbf) || payload.nbf > at + 300)) return false;
+  if (payload.email_verified !== true) return false;
+  if (typeof payload.sub !== "string" || !payload.sub || payload.sub.length > 255)
+    return false;
+  if (!normalizeEmail(payload.email)) return false;
+  const tokenNonce = typeof payload.nonce === "string" && payload.nonce
+    ? payload.nonce : null;
+  const givenNonce = typeof nonce === "string" && nonce ? nonce : null;
+  if ((tokenNonce || givenNonce) &&
+      (!tokenNonce || !givenNonce || !timingSafeEqual(tokenNonce, givenNonce)))
+    return false;
+  return true;
 }

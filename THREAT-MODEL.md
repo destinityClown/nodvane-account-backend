@@ -1,4 +1,4 @@
-# Model ancaman Akun & Premium Nodvane (1 Jan 2027, sync v2)
+# Model ancaman Akun & Premium Nodvane (2 Jan 2027, sync v2 + pengerasan 0.8.55)
 
 Keputusan Limes yang dikunci: login Google+email, Premium via akun
 tanpa kode (Rp9.000/30 hari, Rp49.000 permanen), multi-akun,
@@ -12,12 +12,15 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   sesudah login akun Nodvane. Server mengenkripsi AES-256-GCM
   dengan secret `SYNC_ENCRYPTION_KEY` (base64 32 byte, secret
   Worker, tidak di repo/DB/aplikasi), nonce acak per tulisan.
-  AAD tulisan baru (metadata `aad:2`) = user_id + linkId +
-  blob_version: ciphertext tidak bisa dipindah antar user/tautan
-  atau di-rollback dengan metadata ditukar. Blob lama AAD
-  user_id saja tetap terbaca, termigrasi pada PUT berikutnya.
-  DB hanya menyimpan ciphertext base64url + metadata
-  `{v:2,cipher:"aes-256-gcm",linkId,nonce,aad:2}`.
+  AAD tulisan baru (metadata `aad:3`) = user_id + linkId +
+  blob_version + hitungan akun/external/profil/kosong + owner:
+  ciphertext tidak bisa dipindah antar user/tautan, di-rollback,
+  atau metadata hitungannya diubah. Blob aad:2 dan blob lama AAD
+  user_id saja tetap terbaca, termigrasi pada PUT berikutnya;
+  PUT update wajib blob lama terdekripsi (guard), kekosongan
+  dinilai dari isi terdekripsi (Muse+external+cookie+profil),
+  bukan metadata. Server menstempel ownerAccountId/
+  ownerEmailMasked dari sesi; stamp klien tidak cocok ditolak.
 - Ini BUKAN enkripsi end-to-end dan bukan zero-knowledge:
   operator yang memegang secret Worker + isi DB secara teknis
   bisa membuka sesi tersimpan. Klaim publik tidak boleh menyebut
@@ -40,15 +43,20 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   "sesi sudah tertaut" dan blob lama utuh, pengguna memakai
   akun Nodvane kosong lain atau DELETE eksplisit dulu. Ini
   mencegah set lokal lain menimpa sesi tersimpan diam-diam.
-- Anti-rollback: PUT client baru wajib `expectedVersion` (body)
-  atau `If-Match` (header) = versi blob terakhir yang dilihat;
-  mismatch 409 "versi sesi berubah", replay payload lama tidak
-  menimpa versi baru. TRANSISI: app 0.8.27 belum mengirimnya,
-  field absen masih diterima mode legacy last-write-wins
-  (audit `legacy-no-version`) agar sync app lama tidak rusak;
-  penegakan penuh sesudah app mengirim expectedVersion.
-- Tombstone mengingat linkId yang dihapus: replay PUT linkId
-  lama sesudah DELETE ditolak 409, taut ulang wajib linkId baru.
+- Anti-rollback: PUT wajib `expectedVersion` (body) atau
+  `If-Match` (header) = generasi monotonik kini; tanpa versi
+  400, mismatch 409 "versi sesi berubah". Generasi naik tiap
+  PUT/DELETE dan tidak pernah reset.
+- Riwayat tombstone mengingat SEMUA linkId yang pernah dihapus:
+  replay PUT link lama ditolak 409 selamanya (A-B-A tertutup),
+  taut ulang wajib linkId baru. INSERT/UPDATE/DELETE kondisional
+  satu transaksi: race PUT vs DELETE tidak menghidupkan blob.
+- Klaim basis lokal terikat PUT pertama (`claimOwnerEmail` email
+  penuh; mask ditolak): syarat "save pemilik lama tidak ada"
+  atomik di INSERT yang sama, tanpa endpoint owner-check oracle.
+- Set kosong menimpa save berisi wajib intent terbitan server
+  (terikat link+versi+hash payload, 5 menit, sekali pakai, auth
+  segar); boolean explicitEmpty klien diabaikan.
 - Semua respons API `cache-control: no-store`. Rate limit PUT
   sync dinilai sebelum parse body; DELETE sync/akun ber-rate-limit.
 - Anti-IDOR: user_id selalu dari token sesi, sisipan user_id di
@@ -80,11 +88,10 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   Secret hanya di konfigurasi Worker owner; tidak pernah di
   repo, aplikasi, chat, atau log. Audit/log tidak memuat isi
   sesi, payload, ciphertext, atau secret.
-- Webhook palsu: tanda tangan resmi Lynk (v2 HMAC timestamp+body,
-  v1 sha256 grandTotal+refId+message_id+MerchantKey untuk delivery
-  lama) diverifikasi timing-safe, order dicocokkan token buram
-  utm_content, jumlah di bawah snapshot harga/bukan angka ditolak,
-  blockId wajib hadir dan cocok bila block plan terkonfigurasi,
+- Webhook palsu: hanya tanda tangan v2 HMAC timestamp+raw body
+  (v1 mati, delivery tanpa header v2 ditolak), order dicocokkan
+  token buram utm_content, customerPay wajib rupiah utuh >=
+  snapshot harga, block wajib cocok pada field block resmi,
   hanya order pending segar milik user aktif yang diaktifkan
   (paid=duplicate, refunded/expired/user terhapus ditolak),
   message_id applied tidak mengaktifkan dua kali sedangkan event
@@ -98,15 +105,19 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   hanya order paid, idempoten) + audit; entitlement dihitung ulang
   dari order paid tersisa, bukan dicabut total. Jangan janjikan
   otomatis.
-- Login: rate limit per email, jawaban register/reset seragam
-  (anti oracle), register ulang akun belum terverifikasi tidak
-  menimpa password (anti pre-hijack, hanya kode baru ke pemilik
-  email), email wajib terverifikasi sebelum Premium/sync,
-  penautan Google hanya ke email terverifikasi, reset password
-  mencabut semua sesi login. Reset password tidak menghapus
-  sesi sync tersimpan; menghapusnya wajib DELETE /sync/session
-  atau DELETE /account.
-- Hapus sync: baris blob dihapus dari DB hidup + tombstone,
+- Login: rate limit berlapis email+IP/IP/email longgar/global
+  (anti stuffing tanpa mengunci korban), PBKDF2 dummy untuk
+  email tak dikenal (anti timing), jawaban register/reset
+  seragam. Pre-hijack mati: password sah ditetapkan pemilik
+  mailbox saat verify-email (tanpa password baru, password awal
+  register dihapus); Google atas email belum terverifikasi
+  memverifikasi + menghapus password awal + menaut. Reset
+  mencabut semua sesi + identity Google. Token email konsumsi
+  atomik, token segar tidak dibatalkan request berulang.
+  Sesi absolut 30 hari + idle 14 hari; aksi destruktif wajib
+  auth segar/password ulang. ID token Google: iat/nbf/nonce
+  divalidasi, sekali pakai, kid asing cooldown refresh JWKS.
+- Hapus sync: baris blob dihapus dari DB hidup + riwayat tombstone,
   GET sesudahnya 404. Cadangan D1 Time Travel (free 7 hari)
   kedaluwarsa sendiri; penghapusan instan dari cadangan tidak
   dijanjikan. Wajib uji hapus->unduh lagi sesudah deploy.

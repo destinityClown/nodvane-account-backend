@@ -1,0 +1,27 @@
+          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
+          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
+            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
+        ]);
+        await audit(env, user.id, "account_deleted");
+        return json({ ok: true });
+      }
+      return err(404, "tidak dikenal");
+    } catch (e) {
+      if (e instanceof HttpError) return err(e.status, e.code);
+      return err(500, "kesalahan server");
+    }
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    maybeCleanup(env, ctx);
+    try { return withCors(req, await handle(req, env)); }
+    catch (e) {
+      if (e instanceof HttpError) return withCors(req, err(e.status, e.code));
+      return withCors(req, err(500, "kesalahan server"));
+    }
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(ensureSchema(env).then(() => retentionCleanup(env)));
+  },
+};
