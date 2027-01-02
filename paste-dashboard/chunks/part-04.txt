@@ -1,3 +1,14 @@
+  const headers = new Headers(res.headers);
+  headers.set("access-control-allow-origin", origin);
+  headers.set("vary", "Origin");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+function corsPreflight(req) {
+  const origin = req.headers.get("origin") ?? "";
+  if (!APP_ORIGINS.has(origin)) return err(403, "origin ditolak");
+  return new Response(null, { status: 204, headers: {
+    "access-control-allow-origin": origin,
+    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
     "access-control-allow-headers": "authorization, content-type, if-match",
     "access-control-max-age": "86400",
     "vary": "Origin, Access-Control-Request-Headers",
@@ -89,14 +100,3 @@ async function createSession(env, userId) {
   return token;
 }
 async function requireUser(req, env) {
-  const auth = req.headers.get("authorization") ?? "";
-  if (!auth.startsWith("Bearer ")) return null;
-  const row = await env.DB.prepare(
-    "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id " +
-    "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.deleted_at IS NULL"
-  ).bind(await sha256Hex(auth.slice(7)), nowSec()).first();
-  return row ?? null;
-}
-async function entitlement(env, userId) {
-  return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
-}

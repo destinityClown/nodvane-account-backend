@@ -1,3 +1,14 @@
+    return reply("rejected_race", err(422, "order tidak lagi pending"));
+  }
+  await audit(env, order.user_id,
+    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
+    // Aktivasi lewat gerbang tes Rp1 ditandai di audit supaya
+    // tidak tertukar pembayaran harga normal.
+    amount < order.price_idr ? `${order.plan} lynk-test-min` : order.plan);
+  return reply("applied", json({ ok: true,
+    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
+}
+
 // Sync sesi otomatis v2 (keputusan Limes 1 Jan 2027): multi-akun,
 // tanpa tombol, tanpa passphrase. Per akun Nodvane hanya status
 // Gratis/Premium + satu sesi Muse tertaut (linkId). Server
@@ -39,7 +50,7 @@ async function syncPut(req, env, user) {
   if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
   const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
   if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
-  const payloadErr = validateSyncPayload(b?.payload);
+  const payloadErr = validateSyncPayload(b?.payload, user.id);
   if (payloadErr) return err(400, payloadErr);
   const payloadBytes = new TextEncoder().encode(b.payload).length;
   if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
@@ -82,12 +93,3 @@ async function syncPut(req, env, user) {
     }
     if (!key) return err(503, "sync belum tersedia");
     const nextVersion = currentVersion + 1;
-    const { ciphertext, nonce } = await encryptSyncPayload(
-      key, user.id, b.payload, syncAad(user.id, b.linkId, nextVersion));
-    const metadata = JSON.stringify(
-      { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce, aad: 2 });
-    const at = nowSec();
-    await env.DB.prepare(
-      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
-      "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext," +
-      "metadata=excluded.metadata,blob_version=excluded.blob_version," +

@@ -1,3 +1,15 @@
+    if (await rateLimit(env, "lynk-diag", 120))
+      await env.DB.prepare(
+        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
+      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
+  } catch {}
+}
+
+async function lynkWebhook(req, env) {
+  const { body, meta, raw } = await webhookBody(req);
+  const p = parseLynkWebhook(body);
+  const given = (req.headers.get("x-lynk-signature") ?? "").trim();
+  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
   const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
   const diag = {
     method: req.method,
@@ -76,8 +88,3 @@
   }
   // Fail-closed: hanya order pending segar milik user aktif yang
   // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
-  // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
-  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
-  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
-  if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }
-  if (order.status !== "pending") { await record("rejected"); return reply("rejected_status", err(422, "status order tidak dikenal")); }

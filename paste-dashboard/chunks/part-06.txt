@@ -1,3 +1,14 @@
+    ...(sent?.devToken ? { devToken: sent.devToken } : {}) }, 202);
+}
+
+async function consumeEmailToken(env, token, purpose) {
+  if (typeof token !== "string" || token.length < 16 || token.length > 128) return null;
+  const hash = await sha256Hex(token);
+  const row = await env.DB.prepare(
+    "SELECT * FROM email_tokens WHERE token_hash=? AND purpose=? AND used_at IS NULL AND expires_at>?"
+  ).bind(hash, purpose, nowSec()).first();
+  if (!row) return null;
+  await env.DB.prepare("UPDATE email_tokens SET used_at=? WHERE token_hash=?")
     .bind(nowSec(), hash).run();
   return row.user_id;
 }
@@ -88,16 +99,3 @@ async function googleLogin(req, env) {
     }
     await env.DB.prepare(
       "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
-    ).bind(payload.sub, user.id, nowSec()).run();
-  }
-  const token = await createSession(env, user.id);
-  await audit(env, user.id, "login_google");
-  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
-}
-
-async function checkout(req, env, user) {
-  const b = await bodyJson(req);
-  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
-  if (!plan) return err(400, "plan tidak dikenal");
-  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
-  const base = planConfig(env, plan.id).url;

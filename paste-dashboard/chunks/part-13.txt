@@ -1,3 +1,13 @@
+          ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
+      }
+
+      const user = await requireUser(req, env);
+      if (!user) return err(401, "belum masuk");
+      if (req.method === "GET" && path === "/me")
+        return json(mePayload(user, await entitlement(env, user.id)));
+      if (req.method === "POST" && path === "/auth/logout") {
+        const token = (req.headers.get("authorization") ?? "").slice(7);
+        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
           .bind(nowSec(), await sha256Hex(token)).run();
         return json({ ok: true });
       }

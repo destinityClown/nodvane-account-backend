@@ -1,3 +1,12 @@
+    const { ciphertext, nonce } = await encryptSyncPayload(
+      key, user.id, b.payload, syncAad(user.id, b.linkId, nextVersion));
+    const metadata = JSON.stringify(
+      { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce, aad: 2 });
+    const at = nowSec();
+    await env.DB.prepare(
+      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET ciphertext=excluded.ciphertext," +
+      "metadata=excluded.metadata,blob_version=excluded.blob_version," +
       "updated_at=excluded.updated_at " +
       "WHERE json_extract(sync_blobs.metadata,'$.v')=2 " +
       "AND json_extract(sync_blobs.metadata,'$.linkId')=? " +
@@ -83,12 +92,3 @@ async function handle(req, env) {
           .bind(nowSec(), userId).run();
         return json({ ok: true });
       }
-      if (req.method === "POST" && path === "/auth/request-reset") {
-        const b = await bodyJson(req);
-        const email = normalizeEmail(b?.email);
-        const user = email && await env.DB.prepare(
-          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-        if (!authConfig(env).email && env.ALLOW_DEV_TOKENS !== "1")
-          return err(501, "email belum dikonfigurasi");
-        let sent = null;
-        if (user && await rateLimit(env, `reset:${email}`, 5)) sent = await issueEmailToken(env, user, "reset");

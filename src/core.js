@@ -281,12 +281,21 @@ export function validSyncLinkId(v) {
 // Payload wajib string JSON objek (bukan array/skalar/kosong).
 // Mengembalikan pesan error, atau null bila valid. Ukuran dicek
 // terpisah sebagai 413 di handler.
-export function validateSyncPayload(payload) {
+export function validateSyncPayload(payload, ownerAccountId = null) {
   if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
   let parsed;
   try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     return "payload wajib objek JSON";
+  if (!Array.isArray(parsed.accounts)) return "payload sesi tidak valid";
+  if (parsed.externalAgents !== undefined && !Array.isArray(parsed.externalAgents))
+    return "payload sesi tidak valid";
+  if ("groupChats" in parsed || "directChats" in parsed || "activityTasks" in parsed)
+    return "payload sesi tidak valid";
+  if (parsed.ownerAccountId !== undefined &&
+      (typeof parsed.ownerAccountId !== "string" ||
+       (ownerAccountId && parsed.ownerAccountId !== ownerAccountId)))
+    return "payload bukan milik akun ini";
   return null;
 }
 // Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat

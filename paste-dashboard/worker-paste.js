@@ -292,12 +292,21 @@ function validSyncLinkId(v) {
 // Payload wajib string JSON objek (bukan array/skalar/kosong).
 // Mengembalikan pesan error, atau null bila valid. Ukuran dicek
 // terpisah sebagai 413 di handler.
-function validateSyncPayload(payload) {
+function validateSyncPayload(payload, ownerAccountId = null) {
   if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
   let parsed;
   try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     return "payload wajib objek JSON";
+  if (!Array.isArray(parsed.accounts)) return "payload sesi tidak valid";
+  if (parsed.externalAgents !== undefined && !Array.isArray(parsed.externalAgents))
+    return "payload sesi tidak valid";
+  if ("groupChats" in parsed || "directChats" in parsed || "activityTasks" in parsed)
+    return "payload sesi tidak valid";
+  if (parsed.ownerAccountId !== undefined &&
+      (typeof parsed.ownerAccountId !== "string" ||
+       (ownerAccountId && parsed.ownerAccountId !== ownerAccountId)))
+    return "payload bukan milik akun ini";
   return null;
 }
 // Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
@@ -516,7 +525,7 @@ async function entitlement(env, userId) {
   return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
 }
 function mePayload(user, ent) {
-  return { emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
+  return { accountId: user.id, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
     ...premiumStatus(ent) };
 }
 
@@ -1018,7 +1027,7 @@ async function syncPut(req, env, user) {
   if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
   const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
   if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
-  const payloadErr = validateSyncPayload(b?.payload);
+  const payloadErr = validateSyncPayload(b?.payload, user.id);
   if (payloadErr) return err(400, payloadErr);
   const payloadBytes = new TextEncoder().encode(b.payload).length;
   if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");

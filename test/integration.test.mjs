@@ -104,7 +104,7 @@ test("alur akun -> premium webhook idempoten -> sync hapus", async () => {
   assert.ok(st.graceUntil <= st.premiumUntil);
 
   env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
-  const payloadSesi = JSON.stringify({ akun: ["sesi-uji-utama"] });
+  const payloadSesi = JSON.stringify({ accounts: ["sesi-uji-utama"] });
   r = await call(env, "PUT", "/sync/session",
     { linkId: "link-utama-123456", payload: payloadSesi }, auth);
   assert.equal(r.status, 200);
@@ -729,9 +729,9 @@ test("sync v2: taut pertama, update link sama, link beda 409 utuh, isolasi user"
   const env = makeEnv();
   env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
   const u1 = await makeUser(env, "syncv2-1@example.com");
-  const payloadA = JSON.stringify({ akun: ["enam-akun"], token: "TOKEN-RAHASIA-A" });
-  const payloadA2 = JSON.stringify({ akun: ["enam-akun", "baru"], token: "TOKEN-RAHASIA-A2" });
-  const payloadB = JSON.stringify({ akun: ["sepuluh-akun"] });
+  const payloadA = JSON.stringify({ accounts: ["enam-akun"], token: "TOKEN-RAHASIA-A" });
+  const payloadA2 = JSON.stringify({ accounts: ["enam-akun", "baru"], token: "TOKEN-RAHASIA-A2" });
+  const payloadB = JSON.stringify({ accounts: ["sepuluh-akun"] });
   // Belum ada sesi: 404 pesan kontrak.
   let r = await call(env, "GET", "/sync/session", null, u1.auth);
   assert.equal(r.status, 404);
@@ -820,7 +820,7 @@ test("sync v2: blob legacy passphrase PUT 409 GET 410 utuh sampai DELETE", async
   assert.equal(r.status, 410);
   assert.equal((await r.json()).error, "sesi lama tidak terbaca, taut ulang");
   r = await call(env, "PUT", "/sync/session",
-    { linkId: "link-baru-12345678", payload: JSON.stringify({ akun: [] }) }, u.auth);
+    { linkId: "link-baru-12345678", payload: JSON.stringify({ accounts: [] }) }, u.auth);
   assert.equal(r.status, 409);
   assert.equal((await r.json()).error, "sesi lama, taut ulang");
   const row = env._db.prepare("SELECT ciphertext,metadata,blob_version FROM sync_blobs").get();
@@ -831,7 +831,7 @@ test("sync v2: blob legacy passphrase PUT 409 GET 410 utuh sampai DELETE", async
   r = await call(env, "DELETE", "/sync/session", null, u.auth);
   assert.equal(r.status, 200);
   r = await call(env, "PUT", "/sync/session",
-    { linkId: "link-baru-12345678", payload: JSON.stringify({ akun: ["baru"] }) }, u.auth);
+    { linkId: "link-baru-12345678", payload: JSON.stringify({ accounts: ["baru"] }) }, u.auth);
   assert.equal(r.status, 200);
   assert.equal((await r.json()).blobVersion, 1);
 });
@@ -839,7 +839,7 @@ test("sync v2: blob legacy passphrase PUT 409 GET 410 utuh sampai DELETE", async
 test("sync v2: secret hilang/invalid 503 + config sync, validasi payload/linkId", async () => {
   const env = makeEnv();
   const u = await makeUser(env, "syncsecret@example.com");
-  const body = { linkId: "link-secret-123456", payload: JSON.stringify({ akun: [1] }) };
+  const body = { linkId: "link-secret-123456", payload: JSON.stringify({ accounts: [1] }) };
   // Tanpa secret: config sync false, PUT 503, tidak ada blob tersimpan.
   let r = await call(env, "GET", "/auth/config");
   assert.equal((await r.json()).sync, false);
@@ -871,20 +871,20 @@ test("sync v2: secret hilang/invalid 503 + config sync, validasi payload/linkId"
   // Validasi: linkId/payload buruk 400, payload raksasa 413.
   env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
   for (const bad of [
-    { linkId: "pendek", payload: "{}" },
-    { linkId: "ada spasi di sini!!", payload: "{}" },
+    { linkId: "pendek", payload: "{\"accounts\":[]}" },
+    { linkId: "ada spasi di sini!!", payload: "{\"accounts\":[]}" },
     { linkId: "link-valid-1234567", payload: "" },
     { linkId: "link-valid-1234567", payload: "bukan json" },
     { linkId: "link-valid-1234567", payload: "[1,2]" },
     { linkId: "link-valid-1234567", payload: 42 },
-    { payload: "{}" },
+    { payload: "{\"accounts\":[]}" },
   ]) {
     r = await call(env, "PUT", "/sync/session", bad, u.auth);
     assert.equal(r.status, 400, JSON.stringify(bad).slice(0, 60));
   }
   r = await call(env, "PUT", "/sync/session",
     { linkId: "link-secret-123456",
-      payload: JSON.stringify({ isi: "x".repeat(385 * 1024) }) }, u.auth);
+      payload: JSON.stringify({ accounts: [], isi: "x".repeat(385 * 1024) }) }, u.auth);
   assert.equal(r.status, 413);
 });
 
@@ -941,8 +941,8 @@ test("hardening sync: expectedVersion anti-rollback, legacy app lama tetap jalan
   env.SYNC_ENCRYPTION_KEY = SYNC_SECRET;
   const u = await makeUser(env, "hard-versi@example.com");
   const link = "link-hard-versi-123";
-  const p1 = JSON.stringify({ akun: ["v1"] });
-  const p2 = JSON.stringify({ akun: ["v2"] });
+  const p1 = JSON.stringify({ accounts: ["v1"] });
+  const p2 = JSON.stringify({ accounts: ["v2"] });
   // Client baru: expectedVersion 0 taut pertama, 1 update.
   let r = await call(env, "PUT", "/sync/session",
     { linkId: link, payload: p1, expectedVersion: 0 }, u.auth);
@@ -1000,7 +1000,7 @@ test("hardening sync: tombstone link lama, IDOR delete, user_id sisipan, token m
   const b = await makeUser(env, "hard-b@example.com");
   const aId = env._db.prepare("SELECT id FROM users WHERE email=?")
     .get("hard-a@example.com").id;
-  const pA = JSON.stringify({ akun: ["milik-a"] });
+  const pA = JSON.stringify({ accounts: ["milik-a"] });
   let r = await call(env, "PUT", "/sync/session",
     { linkId: "link-milik-a-12345", payload: pA, expectedVersion: 0 }, a.auth);
   assert.equal(r.status, 200);
@@ -1015,7 +1015,7 @@ test("hardening sync: tombstone link lama, IDOR delete, user_id sisipan, token m
   assert.equal((await r.json()).payload, pA);
   // B PUT dengan user_id sisipan A: tertulis ke akun B, bukan A.
   r = await call(env, "PUT", "/sync/session",
-    { linkId: "link-milik-b-12345", payload: JSON.stringify({ akun: ["b"] }),
+    { linkId: "link-milik-b-12345", payload: JSON.stringify({ accounts: ["b"] }),
       user_id: aId, expectedVersion: 0 }, b.auth);
   assert.equal(r.status, 200);
   r = await call(env, "GET", "/sync/session", null, a.auth);
@@ -1023,9 +1023,9 @@ test("hardening sync: tombstone link lama, IDOR delete, user_id sisipan, token m
   // Tanpa token / token sampah: 401 semua jalur sync + /me.
   for (const [m, path] of [["GET", "/sync/session"], ["PUT", "/sync/session"],
       ["DELETE", "/sync/session"], ["GET", "/me"], ["DELETE", "/account"]]) {
-    r = await call(env, m, path, m === "PUT" ? { linkId: "link-x-1234567890", payload: "{}" } : null);
+    r = await call(env, m, path, m === "PUT" ? { linkId: "link-x-1234567890", payload: "{\"accounts\":[]}" } : null);
     assert.equal(r.status, 401, `${m} ${path} tanpa token`);
-    r = await call(env, m, path, m === "PUT" ? { linkId: "link-x-1234567890", payload: "{}" } : null,
+    r = await call(env, m, path, m === "PUT" ? { linkId: "link-x-1234567890", payload: "{\"accounts\":[]}" } : null,
       { authorization: "Bearer token-sampah" });
     assert.equal(r.status, 401, `${m} ${path} token sampah`);
   }
@@ -1063,10 +1063,10 @@ test("hardening sync: metadata ditukar/versi diubah gagal, blob AAD lama termigr
   const a = await makeUser(env, "hard-meta-a@example.com");
   const b = await makeUser(env, "hard-meta-b@example.com");
   await call(env, "PUT", "/sync/session",
-    { linkId: "link-meta-a-123456", payload: JSON.stringify({ akun: ["a"] }),
+    { linkId: "link-meta-a-123456", payload: JSON.stringify({ accounts: ["a"] }),
       expectedVersion: 0 }, a.auth);
   await call(env, "PUT", "/sync/session",
-    { linkId: "link-meta-b-123456", payload: JSON.stringify({ akun: ["b"] }),
+    { linkId: "link-meta-b-123456", payload: JSON.stringify({ accounts: ["b"] }),
       expectedVersion: 0 }, b.auth);
   const rows = env._db.prepare(
     "SELECT user_id,metadata FROM sync_blobs ORDER BY metadata").all();
@@ -1098,7 +1098,7 @@ test("hardening sync: metadata ditukar/versi diubah gagal, blob AAD lama termigr
   const lama = await makeUser(env, "hard-lama@example.com");
   const lamaId = env._db.prepare("SELECT id FROM users WHERE email=?")
     .get("hard-lama@example.com").id;
-  const payloadLama = JSON.stringify({ akun: ["sesi-lama"] });
+  const payloadLama = JSON.stringify({ accounts: ["sesi-lama"] });
   const encLama = await encryptSyncPayload(
     parseSyncEncryptionKey(SYNC_SECRET), lamaId, payloadLama);
   env._db.prepare(
@@ -1126,7 +1126,7 @@ test("hardening sync: rate limit PUT sebelum parse + DELETE sync", async () => {
   const u = await makeUser(env, "hard-rate@example.com");
   for (let i = 0; i < 60; i++) {
     const r = await call(env, "PUT", "/sync/session",
-      { linkId: "link-rate-12345678", payload: JSON.stringify({ i }) }, u.auth);
+      { linkId: "link-rate-12345678", payload: JSON.stringify({ accounts: [], i }) }, u.auth);
     assert.equal(r.status, 200, `PUT ${i}`);
   }
   // Body rusak sesudah limit habis: 429 membuktikan rate limit

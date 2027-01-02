@@ -9,7 +9,7 @@ import {
   PLANS, SYNC_PAYLOAD_MAX_BYTES, PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH,
   ORDER_PENDING_TTL_SEC, nowSec, randomId,
   randomToken, sha256Hex, timingSafeEqual, maskEmail, normalizeEmail,
-  hashPassword, verifyPassword, premiumStatus, applyPlan, recomputeEntitlement,
+  hashPassword, verifyPassword, premiumStatus, recomputeEntitlement,
   orderStatusReason,
   lynkSignature, verifyLynkSignatureV2, parseLynkWebhook, payloadShape, safeEventName,
   validSyncLinkId, validateSyncPayload, parseSyncEncryptionKey,
@@ -166,7 +166,7 @@ async function entitlement(env, userId) {
   return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
 }
 function mePayload(user, ent) {
-  return { emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
+  return { accountId: user.id, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
     ...premiumStatus(ent) };
 }
 
@@ -668,7 +668,7 @@ async function syncPut(req, env, user) {
   if (!(await rateLimit(env, `sync-put:${user.id}`, 60))) return err(429, "terlalu sering");
   const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
   if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
-  const payloadErr = validateSyncPayload(b?.payload);
+  const payloadErr = validateSyncPayload(b?.payload, user.id);
   if (payloadErr) return err(400, payloadErr);
   const payloadBytes = new TextEncoder().encode(b.payload).length;
   if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");

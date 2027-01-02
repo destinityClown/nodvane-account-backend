@@ -87,15 +87,12 @@ function validSyncLinkId(v) {
 // Payload wajib string JSON objek (bukan array/skalar/kosong).
 // Mengembalikan pesan error, atau null bila valid. Ukuran dicek
 // terpisah sebagai 413 di handler.
-function validateSyncPayload(payload) {
+function validateSyncPayload(payload, ownerAccountId = null) {
   if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
   let parsed;
   try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     return "payload wajib objek JSON";
-  return null;
-}
-// Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
-// 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
-// tidak pernah menyimpan plaintext sebagai gantinya.
-function parseSyncEncryptionKey(value) {
+  if (!Array.isArray(parsed.accounts)) return "payload sesi tidak valid";
+  if (parsed.externalAgents !== undefined && !Array.isArray(parsed.externalAgents))
+    return "payload sesi tidak valid";

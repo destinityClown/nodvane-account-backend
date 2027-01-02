@@ -75,7 +75,7 @@ test("sync v2: linkId + payload + secret + enkripsi AAD user", async () => {
   assert.ok(!validSyncLinkId("a".repeat(129)));
   assert.ok(!validSyncLinkId("ada spasi di sini!!"));
   assert.ok(!validSyncLinkId(1234567890123456));
-  assert.equal(validateSyncPayload('{"akun":[]}'), null);
+  assert.equal(validateSyncPayload('{"accounts":[]}'), null);
   assert.ok(validateSyncPayload(""));
   assert.ok(validateSyncPayload("bukan json"));
   assert.ok(validateSyncPayload("[1,2]"));

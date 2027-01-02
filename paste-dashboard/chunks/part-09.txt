@@ -1,3 +1,8 @@
+  // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
+  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
+  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
+  if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }
+  if (order.status !== "pending") { await record("rejected"); return reply("rejected_status", err(422, "status order tidak dikenal")); }
   if (nowSec() - order.created_at > ORDER_PENDING_TTL_SEC) {
     await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'").bind(order.id).run();
     await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
@@ -68,14 +73,3 @@
     .bind(order.id).first();
   if (after?.status !== "paid" || after.lynk_ref_id !== String(p.refId)) {
     await record("rejected");
-    return reply("rejected_race", err(422, "order tidak lagi pending"));
-  }
-  await audit(env, order.user_id,
-    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
-    // Aktivasi lewat gerbang tes Rp1 ditandai di audit supaya
-    // tidak tertukar pembayaran harga normal.
-    amount < order.price_idr ? `${order.plan} lynk-test-min` : order.plan);
-  return reply("applied", json({ ok: true,
-    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
-}
-

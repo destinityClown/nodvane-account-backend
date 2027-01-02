@@ -1,3 +1,15 @@
+  if ("groupChats" in parsed || "directChats" in parsed || "activityTasks" in parsed)
+    return "payload sesi tidak valid";
+  if (parsed.ownerAccountId !== undefined &&
+      (typeof parsed.ownerAccountId !== "string" ||
+       (ownerAccountId && parsed.ownerAccountId !== ownerAccountId)))
+    return "payload bukan milik akun ini";
+  return null;
+}
+// Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
+// 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
+// tidak pernah menyimpan plaintext sebagai gantinya.
+function parseSyncEncryptionKey(value) {
   if (typeof value !== "string") return null;
   const t = value.trim();
   if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(t) || t.length % 4 === 1) return null;
@@ -96,14 +108,3 @@ const APP_ORIGINS = new Set([
 function withCors(req, res) {
   const origin = req.headers.get("origin") ?? "";
   if (!APP_ORIGINS.has(origin)) return res;
-  const headers = new Headers(res.headers);
-  headers.set("access-control-allow-origin", origin);
-  headers.set("vary", "Origin");
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
-}
-function corsPreflight(req) {
-  const origin = req.headers.get("origin") ?? "";
-  if (!APP_ORIGINS.has(origin)) return err(403, "origin ditolak");
-  return new Response(null, { status: 204, headers: {
-    "access-control-allow-origin": origin,
-    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",

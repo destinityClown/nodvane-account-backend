@@ -1,3 +1,16 @@
+    ).bind(payload.sub, user.id, nowSec()).run();
+  }
+  const token = await createSession(env, user.id);
+  await audit(env, user.id, "login_google");
+  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+}
+
+async function checkout(req, env, user) {
+  const b = await bodyJson(req);
+  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
+  if (!plan) return err(400, "plan tidak dikenal");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const base = planConfig(env, plan.id).url;
   // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
   // memblokir plan yang sudah siap.
   if (!planCheckoutReady(env, plan.id) || !base)
@@ -84,15 +97,3 @@ const LYNK_TEST_EVENTS = new Set(
 async function logWebhookDiag(env, diag) {
   try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
   try {
-    if (await rateLimit(env, "lynk-diag", 120))
-      await env.DB.prepare(
-        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
-      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
-  } catch {}
-}
-
-async function lynkWebhook(req, env) {
-  const { body, meta, raw } = await webhookBody(req);
-  const p = parseLynkWebhook(body);
-  const given = (req.headers.get("x-lynk-signature") ?? "").trim();
-  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
