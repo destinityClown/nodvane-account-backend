@@ -1,3 +1,52 @@
+  const rawBlock = planId === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  const block = typeof rawBlock === "string" ? rawBlock.trim() : "";
+  let valid = Boolean(env.LYNK_MERCHANT_KEY && url && block) &&
+    isAllowedCheckoutUrl(url);
+  const otherUrl = String(planId === "monthly" ? env.LYNK_CHECKOUT_URL_PERMANENT ?? "" : env.LYNK_CHECKOUT_URL_MONTHLY ?? "").trim();
+  const otherBlock = String(planId === "monthly" ? env.LYNK_BLOCK_PERMANENT ?? "" : env.LYNK_BLOCK_MONTHLY ?? "").trim();
+  if ((url && url === otherUrl) || (block && block === otherBlock)) valid = false;
+  return { ready: valid, url, block };
+}
+function authConfig(env) {
+  // Per plan: satu plan siap tidak menunggu plan lain. googleClientId
+  // publik (bukan secret) supaya aplikasi bisa memulai login Google;
+  // null bila belum dikonfigurasi owner.
+  const checkoutMonthly = planConfig(env, "monthly").ready;
+  const checkoutPermanent = planConfig(env, "permanent").ready;
+  const googleClientId = typeof env.GOOGLE_CLIENT_ID === "string" &&
+    env.GOOGLE_CLIENT_ID.trim() ? env.GOOGLE_CLIENT_ID.trim() : null;
+  return {
+    google: Boolean(googleClientId),
+    googleClientId,
+    email: Boolean(env.MAIL_FROM && (env.RESEND_API_KEY || env.BREVO_API_KEY)),
+    checkoutMonthly,
+    checkoutPermanent,
+    checkout: checkoutMonthly || checkoutPermanent,
+    // Sync sesi otomatis hanya siap bila secret enkripsi server
+    // terpasang valid 32 byte; tanpa itu PUT/GET v2 menjawab 503.
+    sync: Boolean(parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY)),
+  };
+}
+function planCheckoutReady(env, planId) {
+  const c = authConfig(env);
+  return planId === "monthly" ? c.checkoutMonthly : c.checkoutPermanent;
+}
+
+// --- Skema aditif idempoten ---
+// Tabel/kolom/indeks baru dibuat bila belum ada; aman dijalankan
+// berulang dan tidak mengubah data lama. Urutan deploy tidak lagi
+// kritis: kode baru di atas DB lama memigrasi dirinya, migrasi
+// manual (migrations/) tetap disediakan untuk owner.
+let schemaReadyPromise = null;
+function ensureSchema(env) {
+  let pending = schemaReadyPromise;
+  if (!pending) {
+    pending = (async () => {
+      const ddl = [
+        "CREATE TABLE IF NOT EXISTS sync_tombstones(user_id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL,link_id TEXT)",
+        "CREATE TABLE IF NOT EXISTS sync_state(user_id TEXT PRIMARY KEY,generation INTEGER NOT NULL DEFAULT 0,deleted_at INTEGER)",
+        "CREATE TABLE IF NOT EXISTS sync_link_history(user_id TEXT NOT NULL,link_id TEXT NOT NULL,deleted_at INTEGER NOT NULL,PRIMARY KEY(user_id,link_id))",
         "CREATE TABLE IF NOT EXISTS sync_empty_intents(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,link_id TEXT NOT NULL,expected_version INTEGER NOT NULL,payload_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,used_at INTEGER)",
         "CREATE TABLE IF NOT EXISTS google_token_replays(token_hash TEXT PRIMARY KEY,expires_at INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS idx_payment_events_order ON payment_events(order_id,received_at)",
@@ -23,74 +72,8 @@
         "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER",
         "ALTER TABLE email_tokens ADD COLUMN created_at INTEGER",
         "ALTER TABLE entitlements ADD COLUMN version INTEGER NOT NULL DEFAULT 0",
-      ]) { try { await env.DB.prepare(sql).run(); } catch {} }
-      await env.DB.batch([
-        env.DB.prepare(
-          "INSERT OR IGNORE INTO sync_state(user_id,generation,deleted_at) " +
-          "SELECT id,COALESCE((SELECT blob_version FROM sync_blobs WHERE user_id=users.id),0)," +
-          "(SELECT deleted_at FROM sync_tombstones WHERE user_id=users.id) FROM users"),
-        env.DB.prepare(
-          "INSERT OR IGNORE INTO sync_link_history(user_id,link_id,deleted_at) " +
-          "SELECT user_id,link_id,deleted_at FROM sync_tombstones WHERE link_id IS NOT NULL"),
-      ]);
-    })();
-    schemaReadyPromise = pending;
-    pending.catch(() => { schemaReadyPromise = null; });
-  }
-  return pending;
-}
-
-// Body dibaca streaming dengan cap: byte ke-(max+1) membatalkan
-// bacaan, body raksasa tidak pernah tertampung penuh di memori.
-async function readBodyCapped(req, maxBytes) {
-  const declared = Number(req.headers.get("content-length") ?? 0);
-  if (Number.isFinite(declared) && declared > maxBytes)
-    throw new HttpError(413, "body terlalu besar");
-  if (!req.body) return "";
-  const reader = req.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new HttpError(413, "body terlalu besar");
-      }
-      chunks.push(value);
-    }
-  } finally { try { reader.releaseLock(); } catch {} }
-  const buf = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
-  return new TextDecoder().decode(buf);
-}
-async function bodyJson(req, maxBytes = BODY_MAX_BYTES) {
-  const text = await readBodyCapped(req, maxBytes);
-  try { return JSON.parse(text); } catch { return null; }
-}
-// Fetch keluar (Resend/JWKS) wajib timeout: penyedia menggantung
-// tidak boleh menggantung request pengguna.
-function fetchTimeoutMs(env) {
-  const n = Number(env.FETCH_TIMEOUT_MS);
-  return Number.isFinite(n) && n > 0 ? Math.min(10000, Math.max(100, n)) : 5000;
-}
-async function fetchWithTimeout(env, url, init = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), fetchTimeoutMs(env));
-  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
-  finally { clearTimeout(timer); }
-}
-function clientIp(req) {
-  const ip = (req.headers.get("cf-connecting-ip") ?? "").trim();
-  return /^[0-9a-fA-F:.]{3,64}$/.test(ip) ? ip : "unknown";
-}
-// Bucket rate-limit disimpan sebagai hash: email/IP tidak pernah
-// plaintext di DB. Jendela tetap per jam kecuali disebut lain.
-async function rateLimit(env, bucket, limit, windowSec = 3600) {
-  const key = (await sha256Hex(bucket)).slice(0, 48);
-  const w = Math.floor(nowSec() / windowSec) * windowSec;
-  const row = await env.DB.prepare(
-    "INSERT INTO rate_limits(bucket,window_start,count) VALUES(?,?,1) " +
+        // 0.8.56: epoch autentikasi (race login-vs-reset), token
+        // transisi webhook (duplicate konkuren), penanda save
+        // kosong (klaim basis tidak diblokir save kosong).
+        "ALTER TABLE users ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0",

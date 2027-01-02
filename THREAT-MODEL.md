@@ -1,4 +1,4 @@
-# Model ancaman Akun & Premium Nodvane (2 Jan 2027, sync v2 + pengerasan 0.8.55)
+# Model ancaman Akun & Premium Nodvane (2 Jan 2027, sync v2 + pengerasan 0.8.56)
 
 Keputusan Limes yang dikunci: login Google+email, Premium via akun
 tanpa kode (Rp9.000/30 hari, Rp49.000 permanen), multi-akun,
@@ -51,10 +51,20 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   replay PUT link lama ditolak 409 selamanya (A-B-A tertutup),
   taut ulang wajib linkId baru. INSERT/UPDATE/DELETE kondisional
   satu transaksi: race PUT vs DELETE tidak menghidupkan blob.
-- Klaim basis lokal terikat PUT pertama (`claimOwnerEmail` email
-  penuh; mask ditolak): syarat "save pemilik lama tidak ada"
-  atomik di INSERT yang sama, tanpa endpoint owner-check oracle.
-- Set kosong menimpa save berisi wajib intent terbitan server
+- Klaim basis lokal dinilai di semua cabang PUT (`claimOwnerEmail`
+  email penuh; mask ditolak, stamp mask-only ditolak): syarat
+  "save pemilik lama berisi tidak ada" atomik di pernyataan
+  tulis, respons gagal seragam konflik versi, bucket klaim
+  10/jam/akun, tanpa endpoint owner-check oracle. Save kosong
+  pemilik tidak memblokir; legacy tak terbaca memblokir.
+  Batas jujur: payload tanpa stamp yang sudah di tangan penyerang
+  tidak bisa dibedakan server dari set baru miliknya sendiri.
+- GET/intent menilai generasi+tombstone: blob sisa restore
+  sesudah DELETE tidak disajikan (404). DELETE sync wajib CAS
+  linkId+expectedVersion: perangkat basi tidak menghapus save
+  terbaru perangkat lain.
+- Set kosong ketat (null/profil-saja termasuk) menimpa save
+  berisi wajib intent terbitan server
   (terikat link+versi+hash payload, 5 menit, sekali pakai, auth
   segar); boolean explicitEmpty klien diabaikan.
 - Semua respons API `cache-control: no-store`. Rate limit PUT
@@ -96,24 +106,36 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   (paid=duplicate, refunded/expired/user terhapus ditolak),
   message_id applied tidak mengaktifkan dua kali sedangkan event
   rejected boleh diproses ulang sesudah payload/konfigurasi benar.
+  Duplicate konkuren idempoten: entitlement terikat token
+  transisi batch pemenang, satu pembayaran menumpuk sekali;
+  record applied tidak ditimpa duplicate/rejected konkuren.
+  Satu link payable per user: ganti plan/permanen aktif menutup
+  pending plan lain.
   Terbukti: webhook Test URL Lynk resmi berhasil (31 Des 2026).
   Sisa: payload pembayaran nyata + grandTotal memuat fee atau
   tidak BELUM terbukti; wajib uji pembayaran nyata nominal plan.
 - Refund/chargeback: FAQ resmi Lynk hanya mendokumentasikan
   payment.received + payment.expired. Pencabutan manual owner via
-  /admin/premium/revoke (rate limit token salah + panggilan sah,
-  hanya order paid, idempoten) + audit; entitlement dihitung ulang
+  /admin/premium/revoke (ADMIN_TOKEN acak ≥32 wajib, hilang/lemah
+  = 503 fail-closed; bucket attempt atomik per IP; hanya order
+  paid, idempoten) + audit; entitlement dihitung ulang
   dari order paid tersisa, bukan dicabut total. Jangan janjikan
   otomatis.
-- Login: rate limit berlapis email+IP/IP/email longgar/global
-  (anti stuffing tanpa mengunci korban), PBKDF2 dummy untuk
+- Login: rate limit berlapis email+IP/IP/email longgar tanpa
+  bucket global pra-autentikasi (tuas DoS pengunci semua user),
+  PBKDF2 dummy untuk
   email tak dikenal (anti timing), jawaban register/reset
   seragam. Pre-hijack mati: password sah ditetapkan pemilik
   mailbox saat verify-email (tanpa password baru, password awal
   register dihapus); Google atas email belum terverifikasi
-  memverifikasi + menghapus password awal + menaut. Reset
-  mencabut semua sesi + identity Google. Token email konsumsi
-  atomik, token segar tidak dibatalkan request berulang.
+  memverifikasi + menghapus password awal + menaut. Reset/verify
+  menaikkan auth_epoch + mencabut semua sesi (sesi login konkuren
+  password-lama tidak selamat), reset juga melepas identity
+  Google. Verify/reset ber-rate-limit per IP dan token dikonsumsi
+  sebelum PBKDF2. Token email klaim slot atomik: burst konkuren
+  tidak membatalkan kode pemilik; bucket kirim per inbox
+  (alias plus/titik Gmail sama). Kirim email async + respons
+  202 queued seragam anti enumerasi timing.
   Sesi absolut 30 hari + idle 14 hari; aksi destruktif wajib
   auth segar/password ulang. ID token Google: iat/nbf/nonce
   divalidasi, sekali pakai, kid asing cooldown refresh JWKS.

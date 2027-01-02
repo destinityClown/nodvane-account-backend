@@ -72,7 +72,8 @@ test("alur akun -> premium webhook v2 idempoten -> sync hapus", async () => {
   assert.equal(stored.ownerAccountId, me.accountId);
   assert.equal(stored.ownerEmailMasked, "u**@example.com");
   assert.equal(sesi.linkId, link(1));
-  r = await call(env, "DELETE", "/sync/session", null, auth);
+  r = await call(env, "DELETE", "/sync/session",
+    { linkId: link(1), expectedVersion: 1 }, auth);
   assert.equal(r.status, 200);
   assert.equal((await r.json()).blobVersion, 2); // generasi monotonik
   r = await call(env, "GET", "/sync/session", null, auth);
@@ -83,7 +84,7 @@ test("alur akun -> premium webhook v2 idempoten -> sync hapus", async () => {
 
   // Refund manual mencabut Premium.
   r = await call(env, "POST", "/admin/premium/revoke",
-    { orderId, reason: "refund uji" }, { "x-admin-token": "test-admin" });
+    { orderId, reason: "refund uji" }, { "x-admin-token": "test-admin-token-0123456789abcdef" });
   assert.equal(r.status, 200);
   r = await call(env, "GET", "/premium/status", null, auth);
   assert.equal((await r.json()).premium, false);
@@ -315,7 +316,7 @@ test("config per-plan + googleClientId publik + host checkout allowlist", async 
 test("refund: hanya paid, idempoten, entitlement hitung ulang, CAS bersamaan", async () => {
   const env = makeEnv();
   const { auth } = await makeUser(env, "refund@example.com");
-  const admin = { "x-admin-token": "test-admin" };
+  const admin = { "x-admin-token": "test-admin-token-0123456789abcdef" };
   let r = await call(env, "POST", "/premium/checkout", { plan: "monthly" }, auth);
   const pendingId = (await r.json()).orderId;
   r = await call(env, "POST", "/admin/premium/revoke", { orderId: pendingId }, admin);
@@ -350,7 +351,7 @@ test("refund: hanya paid, idempoten, entitlement hitung ulang, CAS bersamaan", a
 test("refund permanen jatuh kembali ke bulanan paid; permanen dobel diblokir", async () => {
   const env = makeEnv();
   const { auth } = await makeUser(env, "permanen@example.com");
-  const admin = { "x-admin-token": "test-admin" };
+  const admin = { "x-admin-token": "test-admin-token-0123456789abcdef" };
   await checkoutPay(env, auth, "monthly", "MSG-P1");
   let r = await call(env, "POST", "/premium/checkout", { plan: "permanent" }, auth);
   const perm1 = await r.json();
@@ -373,9 +374,9 @@ test("refund permanen jatuh kembali ke bulanan paid; permanen dobel diblokir", a
   assert.equal(st.plan, "monthly");
 });
 
-test("admin rate limit: 20 token salah mengunci IP", async () => {
+test("admin rate limit: 60 percobaan mengunci IP", async () => {
   const env = makeEnv();
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     const r = await call(env, "POST", "/admin/premium/revoke",
       { orderId: "x" }, { "x-admin-token": "salah" });
     assert.equal(r.status, 401, i);
@@ -384,11 +385,11 @@ test("admin rate limit: 20 token salah mengunci IP", async () => {
     { orderId: "x" }, { "x-admin-token": "salah" });
   assert.equal(r.status, 429);
   r = await call(env, "POST", "/admin/premium/revoke",
-    { orderId: "x" }, { "x-admin-token": "test-admin" });
+    { orderId: "x" }, { "x-admin-token": "test-admin-token-0123456789abcdef" });
   assert.equal(r.status, 429);
   // IP lain tidak ikut terkunci.
   r = await call(env, "POST", "/admin/premium/revoke",
-    { orderId: "x" }, { "x-admin-token": "test-admin",
+    { orderId: "x" }, { "x-admin-token": "test-admin-token-0123456789abcdef",
       "cf-connecting-ip": "198.51.100.7" });
   assert.equal(r.status, 404);
 });
@@ -484,7 +485,7 @@ test("GET /premium/orders/:id hanya milik sendiri + kategori alasan", async () =
   assert.equal(body.reason, null);
   assert.ok(body.paidAt);
   r = await call(env, "POST", "/admin/premium/revoke", { orderId },
-    { "x-admin-token": "test-admin" });
+    { "x-admin-token": "test-admin-token-0123456789abcdef" });
   assert.equal(r.status, 200);
   body = await (await call(env, "GET", `/premium/orders/${orderId}`, null, a.auth)).json();
   assert.equal(body.status, "refunded");
@@ -521,7 +522,7 @@ test("batas body streaming + password maksimum", async () => {
   assert.equal(r.status, 413);
 });
 
-test("Resend menggantung: timeout, register jujur failed", async () => {
+test("Resend menggantung: timeout, register tetap 202 queued seragam", async () => {
   const env = makeEnv();
   delete env.BREVO_API_KEY;
   env.RESEND_API_KEY = "test-resend";
@@ -536,7 +537,7 @@ test("Resend menggantung: timeout, register jujur failed", async () => {
     const r = await call(env, "POST", "/auth/register",
       { email: "timeout@example.com", password: "password-uji-123" });
     assert.equal(r.status, 202);
-    assert.equal((await r.json()).emailDelivery, "failed");
+    assert.equal((await r.json()).emailDelivery, "queued");
     assert.ok(Date.now() - t0 < 3000);
   } finally { globalThis.fetch = origFetch; }
 });
@@ -729,7 +730,7 @@ test("order rejected terlihat pemilik + admin tandai refund expired", async () =
   assert.equal(order.reason, "payment_rejected");
   env._db.prepare("UPDATE orders SET status='expired' WHERE id=?").run(orderId);
   r = await call(env, "POST", "/admin/premium/revoke", { orderId },
-    { "x-admin-token": "test-admin" });
+    { "x-admin-token": "test-admin-token-0123456789abcdef" });
   assert.equal(r.status, 200);
   assert.equal((await r.json()).noEntitlement, true);
   r = await call(env, "GET", `/premium/orders/${orderId}`, null, auth);
@@ -822,7 +823,8 @@ test("sync v2: taut pertama, update link sama, link beda 409 utuh, isolasi user"
   r = await call(env, "GET", "/sync/session", null, u1.auth);
   assert.deepEqual(JSON.parse((await r.json()).payload).accounts, ["enam-akun", "baru"]);
   // DELETE membuka tautan; generasi tidak reset (2 -> hapus 3 -> PUT 4).
-  r = await call(env, "DELETE", "/sync/session", null, u1.auth);
+  r = await call(env, "DELETE", "/sync/session",
+    { linkId: link(10), expectedVersion: 2 }, u1.auth);
   assert.equal((await r.json()).blobVersion, 3);
   r = await call(env, "PUT", "/sync/session",
     { linkId: link(11), payload: payloadB, expectedVersion: 3 }, u1.auth);
@@ -850,7 +852,8 @@ test("sync v2: blob legacy passphrase PUT 409 GET 410 utuh sampai DELETE", async
   const row = env._db.prepare("SELECT ciphertext,metadata,blob_version FROM sync_blobs").get();
   assert.equal(row.ciphertext, "ciphertext-legacy");
   assert.equal(row.blob_version, 3);
-  r = await call(env, "DELETE", "/sync/session", null, u.auth);
+  r = await call(env, "DELETE", "/sync/session",
+    { linkId: link(20), expectedVersion: 3 }, u.auth);
   assert.equal(r.status, 200);
   const gen = (await r.json()).blobVersion;
   assert.equal(gen, 4);
@@ -864,7 +867,7 @@ test("sync v2: blob legacy passphrase PUT 409 GET 410 utuh sampai DELETE", async
 test("sync v2: secret hilang/invalid 503 + validasi payload/linkId/versi", async () => {
   const env = makeEnv();
   const u = await makeUser(env, "syncsecret@example.com");
-  const body = { linkId: link(30), payload: JSON.stringify({ accounts: [1] }),
+  const body = { linkId: link(30), payload: JSON.stringify({ accounts: ["1"] }),
     expectedVersion: 0 };
   let r = await call(env, "GET", "/auth/config");
   assert.equal((await r.json()).sync, false);
@@ -947,7 +950,8 @@ test("sync: riwayat tombstone A-B-A + generasi monotonik + IDOR", async () => {
     { linkId: link(50), payload: pA, expectedVersion: 0 }, a.auth);
   assert.equal(r.status, 200);
   // B DELETE/GET/PUT dengan user_id sisipan hanya menyentuh B.
-  r = await call(env, "DELETE", `/sync/session?user_id=${aId}`, { user_id: aId }, b.auth);
+  r = await call(env, "DELETE", `/sync/session?user_id=${aId}`,
+    { user_id: aId, expectedVersion: 0 }, b.auth);
   assert.equal(r.status, 200);
   r = await call(env, "GET", `/sync/session?user_id=${aId}`, null, b.auth);
   assert.equal(r.status, 404);
@@ -974,7 +978,8 @@ test("sync: riwayat tombstone A-B-A + generasi monotonik + IDOR", async () => {
   assert.equal(r.status, 401);
   // Hapus A (gen 1->2), taut B (3), hapus B (4): replay A maupun B
   // tetap ditolak riwayat, link baru C boleh.
-  r = await call(env, "DELETE", "/sync/session", null, a.auth);
+  r = await call(env, "DELETE", "/sync/session",
+    { linkId: link(50), expectedVersion: 1 }, a.auth);
   assert.equal((await r.json()).blobVersion, 2);
   r = await call(env, "PUT", "/sync/session",
     { linkId: link(50), payload: pA, expectedVersion: 2 }, a.auth);
@@ -983,7 +988,8 @@ test("sync: riwayat tombstone A-B-A + generasi monotonik + IDOR", async () => {
   r = await call(env, "PUT", "/sync/session",
     { linkId: link(52), payload: pA, expectedVersion: 2 }, a.auth);
   assert.equal((await r.json()).blobVersion, 3);
-  r = await call(env, "DELETE", "/sync/session", null, a.auth);
+  r = await call(env, "DELETE", "/sync/session",
+    { linkId: link(52), expectedVersion: 3 }, a.auth);
   assert.equal((await r.json()).blobVersion, 4);
   for (const old of [link(50), link(52)]) {
     r = await call(env, "PUT", "/sync/session",
@@ -1018,7 +1024,7 @@ test("sync klaim basis: terikat PUT, mask ditolak, owner-check oracle mati", asy
     { linkId: link(61), payload: basis, expectedVersion: 0,
       claimOwnerEmail: "baru@example.com" }, other.auth);
   assert.equal(r.status, 409);
-  assert.equal((await r.json()).error, "basis milik akun lain");
+  assert.equal((await r.json()).error, "versi sesi berubah");
   r = await call(env, "GET", "/sync/session", null, other.auth);
   assert.equal(r.status, 404);
   // Gmail lain tetap bisa menyimpan set kosongnya sendiri.
@@ -1038,7 +1044,8 @@ test("sync klaim basis: terikat PUT, mask ditolak, owner-check oracle mati", asy
       claimOwnerEmail: "bukan-email" }, third.auth);
   assert.equal(r.status, 400);
   // Save pemilik terhapus: klaim dilepas, email berikutnya menerima.
-  r = await call(env, "DELETE", "/sync/session", null, fresh.auth);
+  r = await call(env, "DELETE", "/sync/session",
+    { linkId: link(60), expectedVersion: 1 }, fresh.auth);
   assert.equal(r.status, 200);
   r = await call(env, "PUT", "/sync/session",
     { linkId: link(62), payload: basis, expectedVersion: 0,
@@ -1144,7 +1151,8 @@ test("sync metadata ditukar/diubah gagal, blob AAD lama termigrasi", async () =>
     .run(aRow.metadata, aRow.user_id);
   env._db.prepare("UPDATE sync_blobs SET blob_version=blob_version+1").run();
   r = await call(env, "GET", "/sync/session", null, a.auth);
-  assert.equal(r.status, 410);
+  // Versi bukan generasi kini: tidak disajikan (404 tombstone).
+  assert.equal(r.status, 404);
   env._db.prepare("UPDATE sync_blobs SET blob_version=blob_version-1").run();
   r = await call(env, "GET", "/sync/session", null, a.auth);
   assert.equal(r.status, 200);
@@ -1181,16 +1189,26 @@ test("sync race PUT vs DELETE: blob tidak hidup lagi", async () => {
   const p = JSON.stringify({ accounts: ["race"] });
   await call(env, "PUT", "/sync/session",
     { linkId: link(90), payload: p, expectedVersion: 0 }, u.auth);
-  // PUT update dan DELETE bersamaan: hasil akhir selalu terhapus
-  // atau versi konsisten; replay sesudahnya ditolak.
+  // PUT update dan DELETE CAS bersamaan: tepat satu menang.
+  // DELETE basi (PUT menang duluan) ditolak 409, bukan menghapus
+  // save terbaru; DELETE segar sesudahnya tetap bisa.
   const [put, del] = await Promise.all([
     call(env, "PUT", "/sync/session",
       { linkId: link(90), payload: p, expectedVersion: 1 }, u.auth),
-    call(env, "DELETE", "/sync/session", null, u.auth),
+    call(env, "DELETE", "/sync/session",
+      { linkId: link(90), expectedVersion: 1 }, u.auth),
   ]);
   assert.ok([200, 409, 410].includes(put.status));
-  assert.equal(del.status, 200);
+  assert.ok([200, 409].includes(del.status));
+  assert.ok(!(put.status === 200 && del.status === 200));
   let r = await call(env, "GET", "/sync/session", null, u.auth);
+  if (r.status === 200) {
+    const live = await r.json();
+    r = await call(env, "DELETE", "/sync/session",
+      { linkId: link(90), expectedVersion: live.blobVersion }, u.auth);
+    assert.equal(r.status, 200);
+    r = await call(env, "GET", "/sync/session", null, u.auth);
+  }
   assert.equal(r.status, 404);
   const gen = (await r.json()).blobVersion;
   r = await call(env, "PUT", "/sync/session",
@@ -1214,7 +1232,7 @@ test("reauth destruktif + idle timeout + reset mencabut sesi/identity", async ()
     { password: "salah-password" }, u.auth);
   assert.equal(r.status, 401);
   r = await call(env, "DELETE", "/sync/session",
-    { password: "password-uji-123" }, u.auth);
+    { password: "password-uji-123", linkId: link(100), expectedVersion: 1 }, u.auth);
   assert.equal(r.status, 200);
   // Idle >14 hari: sesi mati walau belum kedaluwarsa absolut.
   const idle = await makeUser(env, "idle@example.com");
@@ -1310,10 +1328,12 @@ test("rate limit PUT sebelum parse + DELETE sync", async () => {
   assert.equal(r.status, 429);
   const v = await makeUser(env, "rate2@example.com");
   for (let i = 0; i < 10; i++) {
-    r = await call(env, "DELETE", "/sync/session", null, v.auth);
+    r = await call(env, "DELETE", "/sync/session",
+      { expectedVersion: i }, v.auth);
     assert.equal(r.status, 200, `DELETE ${i}`);
   }
-  r = await call(env, "DELETE", "/sync/session", null, v.auth);
+  r = await call(env, "DELETE", "/sync/session",
+    { expectedVersion: 10 }, v.auth);
   assert.equal(r.status, 429);
 });
 

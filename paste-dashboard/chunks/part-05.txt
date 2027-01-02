@@ -1,3 +1,60 @@
+  if (payload.email_verified !== true) return false;
+  if (typeof payload.sub !== "string" || !payload.sub || payload.sub.length > 255)
+    return false;
+  if (!normalizeEmail(payload.email)) return false;
+  const tokenNonce = typeof payload.nonce === "string" && payload.nonce
+    ? payload.nonce : null;
+  const givenNonce = typeof nonce === "string" && nonce ? nonce : null;
+  if ((tokenNonce || givenNonce) &&
+      (!tokenNonce || !givenNonce || !timingSafeEqual(tokenNonce, givenNonce)))
+    return false;
+  return true;
+}
+
+// Worker backend Akun & Premium Nodvane.
+// Terdeploy di Cloudflare (Worker + D1 nodvane-account); konfigurasi
+// google/email/checkout per plan dinyatakan jujur via /auth/config
+// dan endpoint yang belum terkonfigurasi menjawab 501, bukan
+// berpura-pura jalan. API key Lynk tidak dipakai jalur ini
+// (checkout link + UTM + webhook Merchant Key) dan tidak boleh
+// masuk aplikasi/repo.
+//
+// 0.8.55 (audit keamanan 0.8.54): tidak ada jalur dev-token atau
+// gerbang harga tes di kode; webhook hanya v2; expectedVersion
+// wajib; klaim basis terikat transaksional ke PUT pertama;
+// tombstone riwayat + generasi monotonik; pengosongan save berisi
+// wajib intent terbitan server; verifikasi email menetapkan
+// password pemilik mailbox; sesi idle + re-auth destruktif.
+// 0.8.56 (serang ulang 0.8.55): entitlement webhook terikat token
+// transisi batch sendiri (duplicate konkuren idempoten); klaim
+// basis dinilai semua cabang + respons seragam; stamp mask-only
+// ditolak; kosong ketat (null/profil-saja); GET nilai generasi +
+// tombstone; auth_epoch anti race login-vs-reset; rate limit
+// verify/reset; tanpa bucket global pengunci; ADMIN_TOKEN >=32
+// fail-closed; token email klaim atomik + alias bucket; kirim
+// email async anti enumerasi timing; DELETE sync CAS wajib;
+// save kosong pemilik tidak memblokir klaim.
+
+const SESSION_DAYS = 30;
+const SESSION_IDLE_DAYS = 14;
+const REAUTH_WINDOW_SEC = 30 * 60;
+const BODY_MAX_BYTES = 64 * 1024;
+// Payload sesi maks ~384 KiB; body JSON membungkusnya sebagai
+// string ter-escape, jadi batas body lebih longgar dari payload.
+const SYNC_BODY_MAX_BYTES = 1024 * 1024;
+const WEBHOOK_BODY_MAX_BYTES = 256 * 1024;
+const EMAIL_TOKEN_TTL_SEC = 3600;
+// Token email baru tidak membatalkan/mengganti token yang baru
+// saja terbit: request berulang tidak bisa membatalkan kode
+// pemilik mailbox atau membombardir emailnya.
+const EMAIL_TOKEN_REISSUE_COOLDOWN_SEC = 300;
+const EMPTY_INTENT_TTL_SEC = 300;
+// Semua respons API no-store: respons terautentikasi (/me, GET
+// sync berisi sesi Muse, status Premium) tidak boleh singgah di
+// cache perantara/browser; respons publik pun tidak ada yang
+// perlu di-cache.
+const json = (obj, status = 200, headers = {}) =>
+  new Response(JSON.stringify(obj), { status,
     headers: { "content-type": "application/json",
       "cache-control": "no-store", ...headers } });
 const err = (status, code) => json({ error: code }, status);
@@ -44,52 +101,3 @@ function planConfig(env, planId) {
   // Nilai dashboard di-trim; URL wajib host Lynk resmi https;
   // URL/block kedua plan sama persis = salah paste, tidak siap.
   const rawUrl = planId === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
-  const rawBlock = planId === "monthly" ? env.LYNK_BLOCK_MONTHLY : env.LYNK_BLOCK_PERMANENT;
-  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  const block = typeof rawBlock === "string" ? rawBlock.trim() : "";
-  let valid = Boolean(env.LYNK_MERCHANT_KEY && url && block) &&
-    isAllowedCheckoutUrl(url);
-  const otherUrl = String(planId === "monthly" ? env.LYNK_CHECKOUT_URL_PERMANENT ?? "" : env.LYNK_CHECKOUT_URL_MONTHLY ?? "").trim();
-  const otherBlock = String(planId === "monthly" ? env.LYNK_BLOCK_PERMANENT ?? "" : env.LYNK_BLOCK_MONTHLY ?? "").trim();
-  if ((url && url === otherUrl) || (block && block === otherBlock)) valid = false;
-  return { ready: valid, url, block };
-}
-function authConfig(env) {
-  // Per plan: satu plan siap tidak menunggu plan lain. googleClientId
-  // publik (bukan secret) supaya aplikasi bisa memulai login Google;
-  // null bila belum dikonfigurasi owner.
-  const checkoutMonthly = planConfig(env, "monthly").ready;
-  const checkoutPermanent = planConfig(env, "permanent").ready;
-  const googleClientId = typeof env.GOOGLE_CLIENT_ID === "string" &&
-    env.GOOGLE_CLIENT_ID.trim() ? env.GOOGLE_CLIENT_ID.trim() : null;
-  return {
-    google: Boolean(googleClientId),
-    googleClientId,
-    email: Boolean(env.MAIL_FROM && (env.RESEND_API_KEY || env.BREVO_API_KEY)),
-    checkoutMonthly,
-    checkoutPermanent,
-    checkout: checkoutMonthly || checkoutPermanent,
-    // Sync sesi otomatis hanya siap bila secret enkripsi server
-    // terpasang valid 32 byte; tanpa itu PUT/GET v2 menjawab 503.
-    sync: Boolean(parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY)),
-  };
-}
-function planCheckoutReady(env, planId) {
-  const c = authConfig(env);
-  return planId === "monthly" ? c.checkoutMonthly : c.checkoutPermanent;
-}
-
-// --- Skema aditif idempoten ---
-// Tabel/kolom/indeks baru dibuat bila belum ada; aman dijalankan
-// berulang dan tidak mengubah data lama. Urutan deploy tidak lagi
-// kritis: kode baru di atas DB lama memigrasi dirinya, migrasi
-// manual (migrations/) tetap disediakan untuk owner.
-let schemaReadyPromise = null;
-function ensureSchema(env) {
-  let pending = schemaReadyPromise;
-  if (!pending) {
-    pending = (async () => {
-      const ddl = [
-        "CREATE TABLE IF NOT EXISTS sync_tombstones(user_id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL,link_id TEXT)",
-        "CREATE TABLE IF NOT EXISTS sync_state(user_id TEXT PRIMARY KEY,generation INTEGER NOT NULL DEFAULT 0,deleted_at INTEGER)",
-        "CREATE TABLE IF NOT EXISTS sync_link_history(user_id TEXT NOT NULL,link_id TEXT NOT NULL,deleted_at INTEGER NOT NULL,PRIMARY KEY(user_id,link_id))",

@@ -1,97 +1,101 @@
-      } catch { continue; } // race insert: ulangi sebagai CAS update
-    } else {
-      res = await env.DB.prepare(
-        "UPDATE entitlements SET plan=?,premium_until=?,revoked_at=?,revoke_reason=?," +
-        "updated_at=?,version=version+1 WHERE user_id=? AND version=?")
-        .bind(next?.plan ?? order.plan, next?.premium_until ?? null,
-          next ? null : at, next ? null : reason, at,
-          order.user_id, current.version ?? 0).run();
+        ? " AND EXISTS(SELECT 1 FROM sync_empty_intents WHERE token_hash=? " +
+          "AND user_id=? AND link_id=? AND expected_version=? AND payload_hash=? " +
+          "AND used_at IS NOT NULL)"
+        : ""))
+      .bind(ciphertext, metadata, nextVersion, at, counts.empty ? 1 : 0,
+        user.id, expected.value, b.linkId,
+        user.id, generation, user.id, b.linkId, user.id,
+        claimOwner, claimOwner, user.id,
+        ...(needsIntent
+          ? [intentHash, user.id, b.linkId, expected.value, payloadHash]
+          : [])));
+    stmts.push(bumpState);
+    const results = await env.DB.batch(stmts);
+    if (changesOf(results?.[needsIntent ? 1 : 0]) !== 1) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      const now = await ensureSyncState(env, user.id);
+      return json({ error: "versi sesi berubah",
+        blobVersion: now?.generation ?? generation }, 409);
     }
-    if (changesOf(res) === 1) break;
-    if (attempt === 4) throw new HttpError(409, "refund bersamaan, coba lagi");
+  } else {
+    if (expected.value !== generation) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
+    }
+    const history = await env.DB.prepare(
+      "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+      .bind(user.id, b.linkId).first();
+    if (history) {
+      await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
+      return err(409, "sesi sudah dihapus, taut ulang");
+    }
+    // INSERT kondisional satu pernyataan: generasi, riwayat
+    // tombstone, ketiadaan blob, dan klaim pemilik dinilai atomik
+    // bersama tulisan — race PUT/DELETE/save pemilik tidak bisa
+    // menyelip di antara cek dan tulis.
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at,empty) " +
+        "SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
+        "AND NOT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=?) " +
+        "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?) " +
+        "AND EXISTS(SELECT 1 FROM users WHERE id=? AND deleted_at IS NULL) " +
+        `AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})`)
+        .bind(user.id, ciphertext, metadata, nextVersion, at,
+          counts.empty ? 1 : 0,
+          user.id, generation, user.id, user.id, b.linkId, user.id,
+          claimOwner, claimOwner, user.id),
+      bumpState,
+    ]);
+    if (changesOf(results?.[0]) !== 1) {
+      // Kalah race (termasuk klaim yang baru terblokir):
+      // respons seragam, sebab persis hanya di audit server.
+      const nowState = await ensureSyncState(env, user.id);
+      await audit(env, user.id, "sync_put_conflict",
+        claimOwner && await claimBlocked(env, claimOwner, user.id)
+          ? "klaim-pemilik-lain" : "versi-berubah");
+      return syncVersionConflict(nowState?.generation ?? generation);
+    }
   }
-  if (transitioned) await audit(env, order.user_id, "premium_revoked", order.id);
-  return json({ ok: true, alreadyRefunded: !transitioned,
-    ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
+  await audit(env, user.id, "sync_put",
+    `v${nextVersion} ${payloadBytes}B` +
+    (counts.empty ? " kosong" : "") + (claimOwner ? " klaim" : ""));
+  return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
+    versionGuard: true });
 }
 
-// Retensi: data operasional kedaluwarsa dibersihkan berkala
-// (cron harian + oportunistik maks sekali sehari global).
-// Riwayat tombstone dan order keuangan tidak dihapus.
-async function retentionCleanup(env) {
-  if (!(await rateLimit(env, "retention-cleanup", 1, 86400))) return false;
-  const at = nowSec();
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM rate_limits WHERE window_start<?").bind(at - 2 * 86400),
-    env.DB.prepare(
-      "DELETE FROM email_tokens WHERE expires_at<? OR (used_at IS NOT NULL AND used_at<?)")
-      .bind(at - 7 * 86400, at - 7 * 86400),
-    env.DB.prepare(
-      "DELETE FROM sessions WHERE expires_at<? OR (revoked_at IS NOT NULL AND revoked_at<?)")
-      .bind(at - 30 * 86400, at - 30 * 86400),
-    env.DB.prepare(
-      "DELETE FROM audit_log WHERE action='lynk_webhook_diag' AND created_at<?")
-      .bind(at - 30 * 86400),
-    env.DB.prepare("DELETE FROM audit_log WHERE created_at<?").bind(at - 730 * 86400),
-    env.DB.prepare("DELETE FROM payment_events WHERE received_at<?").bind(at - 400 * 86400),
-    env.DB.prepare("DELETE FROM google_token_replays WHERE expires_at<?").bind(at),
-    env.DB.prepare(
-      "DELETE FROM sync_empty_intents WHERE expires_at<? OR (used_at IS NOT NULL AND used_at<?)")
-      .bind(at - 86400, at - 86400),
-  ]);
-  return true;
-}
-let lastCleanupCheckAt = 0;
-function maybeCleanup(env, ctx) {
-  if (!ctx?.waitUntil) return;
-  if (Date.now() - lastCleanupCheckAt < 3600e3) return;
-  lastCleanupCheckAt = Date.now();
-  ctx.waitUntil(ensureSchema(env).then(() => retentionCleanup(env)).catch(() => {}));
+// Blob hidup = versi persis generasi kini dan link tidak ada
+// di riwayat tombstone. Blob sisa restore sesudah DELETE
+// (versi lama / link terhapus) diperlakukan tidak ada.
+async function syncBlobTombstoned(env, userId, blob, generation) {
+  if (blob.blob_version !== generation) return true;
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind !== "v2") return false;
+  const row = await env.DB.prepare(
+    "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+    .bind(userId, cls.linkId).first();
+  return Boolean(row);
 }
 
-async function handle(req, env) {
-    const url = new URL(req.url);
-    const path = url.pathname;
-    try {
-      if (req.method === "OPTIONS") return corsPreflight(req);
-      await ensureSchema(env);
-      if (path === "/health")
-        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
-      if (req.method === "GET" && path === "/auth/config")
-        return json(authConfig(env), 200, NO_STORE);
-      if (req.method === "POST" && path === "/auth/register") return await register(req, env);
-      if (req.method === "POST" && path === "/auth/login") return await login(req, env);
-      if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
-      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
-        return req.method === "GET" ? json({ ok: true, test: true }) : await lynkWebhook(req, env);
-      if (req.method === "POST" && path === "/auth/verify-email") {
-        const b = await bodyJson(req);
-        // Pre-hijack mati di sini: password sah ditetapkan pemilik
-        // mailbox saat verifikasi. Tanpa password baru, password
-        // awal register (belum terbukti pemiliknya) dihapus dan
-        // pengguna menetapkan lewat reset.
-        const hasPassword = b?.password !== undefined && b.password !== null;
-        if (hasPassword && !validNewPassword(b.password))
-          return err(400, "password tidak valid");
-        const passwordHash = hasPassword ? await hashPassword(b.password) : null;
-        const userId = await consumeEmailToken(env, b?.token, "verify");
-        if (!userId) return err(400, "token tidak valid");
-        await env.DB.batch([
-          env.DB.prepare(
-            "UPDATE users SET email_verified_at=?,password_hash=? WHERE id=?")
-            .bind(nowSec(), passwordHash, userId),
-          env.DB.prepare(
-            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
-            .bind(nowSec(), userId),
-        ]);
-        await audit(env, userId, "email_verified");
-        return json({ ok: true });
-      }
-      if (req.method === "POST" && path === "/auth/request-reset") {
-        const b = await bodyJson(req);
-        const email = normalizeEmail(b?.email);
-        if (!authConfig(env).email) return err(501, "email belum dikonfigurasi");
-        const ip = clientIp(req);
-        // Jawaban selalu 202 queued yang sama, ada/tidak ada akun,
-        // kena limit atau tidak: bukan oracle enumerasi.
-        if (email && await rateLimits(env, [
+// Intent pengosongan terbitan server: hanya untuk menimpa save
+// berisi yang ada dengan set kosong, terikat link+versi+hash
+// payload persis, 5 menit, sekali pakai, wajib auth segar.
+async function syncEmptyIntent(req, env, user) {
+  if (!(await rateLimit(env, `sync-empty-intent:${user.id}`, 10)))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req);
+  if (!validSyncLinkId(b?.linkId) ||
+      !Number.isInteger(b?.expectedVersion) || b.expectedVersion < 0 ||
+      typeof b?.payloadHash !== "string" || !/^[0-9a-f]{64}$/.test(b.payloadHash))
+    return err(400, "intent tidak valid");
+  if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
+  const state = await ensureSyncState(env, user.id);
+  const generation = state?.generation ?? 0;
+  const blob = await env.DB.prepare(
+    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  if (!blob || await syncBlobTombstoned(env, user.id, blob, generation))
+    return json({ error: "belum ada sesi tersimpan", exists: false,
+      blobVersion: generation }, 404);
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind === "legacy")

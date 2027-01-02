@@ -2,8 +2,8 @@
 
 Status: **terdeploy di Cloudflare (Worker + D1 `nodvane-account`,
 health ok).** Live `/auth/config` google/email/checkout/sync
-`true` (terverifikasi 1–2 Jan 2027). Kode 0.8.55 (pengerasan
-audit keamanan 0.8.54) belum terdeploy dari lane ini. Tes lokal:
+`true` (terverifikasi 1–2 Jan 2027). Kode 0.8.56 (pengerasan
+serang ulang 0.8.55) belum terdeploy dari lane ini. Tes lokal:
 `npm test`.
 
 Endpoint: /health, /auth/config|register|login|google|
@@ -11,26 +11,39 @@ verify-email|request-reset|reset|logout, /me,
 /premium/checkout|status|orders/:id, /webhooks/lynk,
 PUT/GET/DELETE /sync/session, POST /sync/session/empty-intent,
 DELETE /account, POST /admin/premium/revoke.
-Tidak ada lagi POST /sync/owner-check (oracle): klaim basis
-lokal dikirim sebagai `claimOwnerEmail` (email penuh) pada PUT
-pertama dan dinilai atomik di dalam INSERT; 409
-`basis milik akun lain` berarti save pemilik lama masih ada.
+Tidak ada POST /sync/owner-check (oracle): klaim basis lokal
+dikirim sebagai `claimOwnerEmail` (email penuh) dan dinilai
+atomik di semua cabang PUT (INSERT maupun UPDATE); klaim gagal
+menjawab 409 seragam `versi sesi berubah` seperti konflik versi
+biasa. Save kosong pemilik lama tidak memblokir klaim; save
+legacy tak terbaca tetap memblokir (fail-closed).
 
-Kontrak klien 0.8.55:
+Kontrak klien 0.8.56:
 - PUT /sync/session wajib `expectedVersion` = generasi kini
   (dari GET/PUT/DELETE/GET-404 `blobVersion`; 0 hanya user yang
   belum pernah sync). Generasi monotonik, tidak reset sesudah
   DELETE; linkId lama yang pernah dihapus ditolak selamanya.
-- Set kosong menimpa save berisi wajib intent:
+- Set kosong ketat (tanpa sesi/agent/cookie bermakna; elemen
+  null/{} dan profil-saja termasuk kosong) menimpa save berisi
+  wajib intent:
   POST /sync/session/empty-intent {linkId, expectedVersion,
   payloadHash=sha256 hex payload persis} lalu PUT dengan
   `emptyIntentToken`. `explicitEmpty` diabaikan server.
 - verify-email {token, password}: password ditetapkan pemilik
   mailbox saat verifikasi; tanpa password, password awal
   register dihapus (tetapkan lewat reset).
-- DELETE /sync/session, DELETE /account, empty-intent wajib
-  auth segar (login ≤30 menit) atau {password}; gagal =
+- DELETE /sync/session wajib CAS {linkId, expectedVersion}
+  persis blob hidup (tanpa blob/legacy cukup expectedVersion =
+  generasi kini) + auth segar; DELETE /account dan empty-intent
+  wajib auth segar (login ≤30 menit) atau {password}; gagal =
   401 {code:"reauth_required"}. Sesi absolut 30 hari, idle 14 hari.
+- Stamp payload ownerEmailMasked tanpa ownerAccountId yang
+  cocok ditolak (mask bukan identitas); server menstempel owner
+  dari sesi. GET sync menilai generasi+tombstone: blob sisa
+  restore sesudah DELETE menjawab 404, bukan disajikan.
+- Refund manual wajib ADMIN_TOKEN acak ≥32 karakter; hilang/
+  lemah = 503 fail-closed. Register/reset selalu 202
+  emailDelivery "queued" (kirim async), bukan status kirim nyata.
 - Login Google: kirim `nonce` yang sama ke Google dan body
   /auth/google bila nonce dipakai; ID token sekali pakai.
 

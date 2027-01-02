@@ -59,7 +59,7 @@ export function makeEnv(schemaSql = null) {
     LYNK_CHECKOUT_URL_PERMANENT: "https://lynk.id/contoh/premium-permanen",
     LYNK_BLOCK_MONTHLY: "block-bulanan",
     LYNK_BLOCK_PERMANENT: "block-permanen",
-    ADMIN_TOKEN: "test-admin",
+    ADMIN_TOKEN: "test-admin-token-0123456789abcdef",
   };
 }
 export const call = (env, method, path, body, headers = {}) => worker.fetch(new Request(

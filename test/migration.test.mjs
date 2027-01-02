@@ -44,6 +44,17 @@ test("skema lama dimigrasi idempoten oleh worker (ensureSchema)", async () => {
   const cols = env._db.prepare("PRAGMA table_info(sessions)").all()
     .map((c) => c.name);
   assert.ok(cols.includes("auth_at") && cols.includes("last_seen_at"));
+  // Kolom 0.8.56 ikut terbentuk di DB lama.
+  assert.ok(cols.includes("auth_epoch"));
+  const userCols = env._db.prepare("PRAGMA table_info(users)").all()
+    .map((c) => c.name);
+  assert.ok(userCols.includes("auth_epoch"));
+  const orderCols = env._db.prepare("PRAGMA table_info(orders)").all()
+    .map((c) => c.name);
+  assert.ok(orderCols.includes("fulfil_token"));
+  const blobCols = env._db.prepare("PRAGMA table_info(sync_blobs)").all()
+    .map((c) => c.name);
+  assert.ok(blobCols.includes("empty"));
   const tables = env._db.prepare(
     "SELECT name FROM sqlite_master WHERE type='table'").all().map((t) => t.name);
   for (const t of ["sync_state", "sync_link_history", "sync_empty_intents",

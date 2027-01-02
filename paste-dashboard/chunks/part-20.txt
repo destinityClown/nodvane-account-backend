@@ -1,0 +1,95 @@
+    ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
+}
+
+// Retensi: data operasional kedaluwarsa dibersihkan berkala
+// (cron harian + oportunistik maks sekali sehari global).
+// Riwayat tombstone dan order keuangan tidak dihapus.
+async function retentionCleanup(env) {
+  if (!(await rateLimit(env, "retention-cleanup", 1, 86400))) return false;
+  const at = nowSec();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM rate_limits WHERE window_start<?").bind(at - 2 * 86400),
+    env.DB.prepare(
+      "DELETE FROM email_tokens WHERE expires_at<? OR (used_at IS NOT NULL AND used_at<?)")
+      .bind(at - 7 * 86400, at - 7 * 86400),
+    env.DB.prepare(
+      "DELETE FROM sessions WHERE expires_at<? OR (revoked_at IS NOT NULL AND revoked_at<?)")
+      .bind(at - 30 * 86400, at - 30 * 86400),
+    env.DB.prepare(
+      "DELETE FROM audit_log WHERE action='lynk_webhook_diag' AND created_at<?")
+      .bind(at - 30 * 86400),
+    env.DB.prepare("DELETE FROM audit_log WHERE created_at<?").bind(at - 730 * 86400),
+    env.DB.prepare("DELETE FROM payment_events WHERE received_at<?").bind(at - 400 * 86400),
+    env.DB.prepare("DELETE FROM google_token_replays WHERE expires_at<?").bind(at),
+    env.DB.prepare(
+      "DELETE FROM sync_empty_intents WHERE expires_at<? OR (used_at IS NOT NULL AND used_at<?)")
+      .bind(at - 86400, at - 86400),
+  ]);
+  return true;
+}
+let lastCleanupCheckAt = 0;
+function maybeCleanup(env, ctx) {
+  if (!ctx?.waitUntil) return;
+  if (Date.now() - lastCleanupCheckAt < 3600e3) return;
+  lastCleanupCheckAt = Date.now();
+  ctx.waitUntil(ensureSchema(env).then(() => retentionCleanup(env)).catch(() => {}));
+}
+
+async function handle(req, env, ctx = null) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    try {
+      if (req.method === "OPTIONS") return corsPreflight(req);
+      await ensureSchema(env);
+      if (path === "/health")
+        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
+      if (req.method === "GET" && path === "/auth/config")
+        return json(authConfig(env), 200, NO_STORE);
+      if (req.method === "POST" && path === "/auth/register") return await register(req, env, ctx);
+      if (req.method === "POST" && path === "/auth/login") return await login(req, env);
+      if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
+      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
+        return req.method === "GET" ? json({ ok: true, test: true }) : await lynkWebhook(req, env);
+      if (req.method === "POST" && path === "/auth/verify-email") {
+        const b = await bodyJson(req);
+        // Pre-hijack mati di sini: password sah ditetapkan pemilik
+        // mailbox saat verifikasi. Tanpa password baru, password
+        // awal register (belum terbukti pemiliknya) dihapus dan
+        // pengguna menetapkan lewat reset.
+        const hasPassword = b?.password !== undefined && b.password !== null;
+        if (hasPassword && !validNewPassword(b.password))
+          return err(400, "password tidak valid");
+        // Rate limit per IP SEBELUM PBKDF2, dan token dikonsumsi
+        // dulu baru hash: token sampah tidak memaksa CPU hash.
+        if (!(await rateLimit(env, `verify-ip:${clientIp(req)}`, 60)))
+          return err(429, "terlalu sering");
+        const userId = await consumeEmailToken(env, b?.token, "verify");
+        if (!userId) return err(400, "token tidak valid");
+        const passwordHash = hasPassword ? await hashPassword(b.password) : null;
+        await env.DB.batch([
+          env.DB.prepare(
+            "UPDATE users SET email_verified_at=?,password_hash=?," +
+            "auth_epoch=COALESCE(auth_epoch,0)+1 WHERE id=?")
+            .bind(nowSec(), passwordHash, userId),
+          env.DB.prepare(
+            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+            .bind(nowSec(), userId),
+        ]);
+        await audit(env, userId, "email_verified");
+        return json({ ok: true });
+      }
+      if (req.method === "POST" && path === "/auth/request-reset") {
+        const b = await bodyJson(req);
+        const email = normalizeEmail(b?.email);
+        if (!authConfig(env).email) return err(501, "email belum dikonfigurasi");
+        const ip = clientIp(req);
+        // Jawaban selalu 202 queued yang sama, ada/tidak ada akun,
+        // kena limit atau tidak: bukan oracle enumerasi. Kirim
+        // async (ctx) supaya latensi email tidak membocorkan.
+        const inbox = email ? normalizeEmailForRateLimit(email) ?? email : null;
+        if (email && await rateLimits(env, [
+          [`reset:${inbox}:${ip}`, 5], [`reset-ip:${ip}`, 60]])) {
+          const user = await env.DB.prepare(
+            "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+          if (user) await issueEmailToken(env, user, "reset", ctx);
+        }

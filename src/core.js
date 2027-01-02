@@ -60,6 +60,22 @@ export function normalizeEmail(email) {
   const e = String(email ?? "").trim().toLowerCase();
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) && e.length <= 254 ? e : null;
 }
+// Bentuk email hanya untuk bucket rate-limit kirim: alias plus
+// (semua domain) dan titik Gmail menunjuk inbox yang sama, jadi
+// membombardir alias tidak boleh mengalahkan batas per inbox.
+// Identitas akun tetap email persis (normalizeEmail), bukan ini.
+export function normalizeEmailForRateLimit(email) {
+  const e = normalizeEmail(email);
+  if (!e) return null;
+  const [local, domain] = e.split("@");
+  let box = local.split("+")[0];
+  let dom = domain;
+  if (dom === "gmail.com" || dom === "googlemail.com") {
+    box = box.replace(/\./g, "");
+    dom = "gmail.com";
+  }
+  return box ? `${box}@${dom}` : e;
+}
 
 export async function hashPassword(password, iterations = PASSWORD_PBKDF2_ITERATIONS) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -287,6 +303,21 @@ export function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMa
   if (!Array.isArray(parsed.accounts)) return "payload sesi tidak valid";
   if (parsed.externalAgents !== undefined && !Array.isArray(parsed.externalAgents))
     return "payload sesi tidak valid";
+  // Elemen sesi/agent wajib objek berisi atau string tak-kosong:
+  // [null]/[{}]/[""] adalah set kosong menyamar, bukan sesi, dan
+  // tidak boleh melewati gerbang intent pengosongan.
+  const validElement = (v) =>
+    (typeof v === "string" && v.trim() !== "") ||
+    (v !== null && typeof v === "object" && !Array.isArray(v) &&
+      Object.values(v).some((x) => x !== null && x !== undefined &&
+        x !== "" && x !== false &&
+        !(Array.isArray(x) && x.length === 0) &&
+        !(x !== null && typeof x === "object" && !Array.isArray(x) &&
+          Object.keys(x).length === 0)));
+  if (!parsed.accounts.every(validElement)) return "payload sesi tidak valid";
+  if (parsed.externalAgents !== undefined &&
+      !parsed.externalAgents.every(validElement))
+    return "payload sesi tidak valid";
   if (parsed.accountCookies !== undefined &&
       (!parsed.accountCookies || typeof parsed.accountCookies !== "object" ||
        Array.isArray(parsed.accountCookies)))
@@ -301,12 +332,16 @@ export function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMa
     return "payload sesi tidak valid";
   // Stamp owner buatan klien tidak dipercaya: bila hadir wajib
   // cocok persis sesi login; server menimpa stamp-nya sendiri.
+  // Mask BUKAN identitas (dua email bisa bermask sama): payload
+  // berstamp mask tanpa ownerAccountId yang cocok ditolak di
+  // semua cabang, tidak dicuci jadi milik akun bermask sama.
   if (parsed.ownerAccountId !== undefined &&
       (typeof parsed.ownerAccountId !== "string" ||
        (ownerAccountId && parsed.ownerAccountId !== ownerAccountId)))
     return "payload bukan milik akun ini";
   if (parsed.ownerEmailMasked !== undefined &&
       (typeof parsed.ownerEmailMasked !== "string" ||
+       parsed.ownerAccountId === undefined ||
        (ownerEmailMasked && parsed.ownerEmailMasked !== ownerEmailMasked)))
     return "payload bukan milik akun ini";
   return null;
@@ -320,25 +355,36 @@ const meaningful = (v) => {
 const SYNC_KNOWN_KEYS = new Set(["schemaVersion", "exportedAtMs", "sourcePlatform",
   "accounts", "externalAgents", "accountCookies", "profile", "profileReset",
   "ownerAccountId", "ownerEmailMasked"]);
-// "Kosong" menyeluruh: sesi Muse + agent eksternal + cookie +
-// profil berharga + kunci tak dikenal berisi. Set kosong akun
-// kedua (accounts/externalAgents [], profile {}, profileReset)
-// adalah satu-satunya bentuk kosong yang sah.
+// "Kosong" ketat untuk gerbang destruktif: tidak ada sesi Muse
+// bermakna, agent eksternal bermakna, cookie bermakna, atau
+// kunci tak dikenal berisi. Elemen [null]/[{}]/[""] tidak
+// dihitung sesi. Profil SAJA (tanpa sesi/agent/cookie) juga
+// kosong: menimpa save berisi dengan profil saja menghapus sesi
+// tersimpan, jadi wajib intent+re-auth sama seperti set kosong.
+// Profil tetap dilaporkan (hasProfile) untuk metadata/AAD.
+const meaningfulElement = (v) => {
+  if (typeof v === "string") return v.trim() !== "";
+  if (v !== null && typeof v === "object" && !Array.isArray(v))
+    return Object.values(v).some(meaningful);
+  return meaningful(v); // angka/true warisan: konservatif berisi
+};
 export function syncPayloadCounts(parsed) {
   const profile = parsed?.profile && typeof parsed.profile === "object" &&
     !Array.isArray(parsed.profile) ? parsed.profile : {};
   const hasProfile = Object.values(profile).some(meaningful);
-  const cookies = parsed?.accountCookies && typeof parsed.accountCookies === "object"
-    ? Object.keys(parsed.accountCookies).length : 0;
+  const cookies = parsed?.accountCookies && typeof parsed.accountCookies === "object" &&
+      !Array.isArray(parsed.accountCookies)
+    ? Object.values(parsed.accountCookies).filter(meaningful).length : 0;
   const unknown = parsed && typeof parsed === "object"
     ? Object.entries(parsed).some(([k, v]) => !SYNC_KNOWN_KEYS.has(k) && meaningful(v))
     : false;
-  const accounts = Array.isArray(parsed?.accounts) ? parsed.accounts.length : 0;
+  const accounts = Array.isArray(parsed?.accounts)
+    ? parsed.accounts.filter(meaningfulElement).length : 0;
   const externalAgents = Array.isArray(parsed?.externalAgents)
-    ? parsed.externalAgents.length : 0;
+    ? parsed.externalAgents.filter(meaningfulElement).length : 0;
   return { accounts, externalAgents, hasProfile,
     empty: accounts === 0 && externalAgents === 0 && cookies === 0 &&
-      !hasProfile && !unknown };
+      !unknown };
 }
 // Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
 // 32 byte. Hilang/invalid -> null; handler menjawab 503 dan

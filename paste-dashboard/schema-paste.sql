@@ -7,7 +7,9 @@
 -- sync true (terverifikasi 1-2 Jan 2027).
 -- 0.8.55: generasi sync monotonik + riwayat tombstone, intent
 -- pengosongan, replay Google sekali pakai, kolom auth/idle sesi,
--- versi CAS entitlement, indeks retensi. Worker juga membuat
+-- versi CAS entitlement, indeks retensi.
+-- 0.8.56: users/sessions.auth_epoch, orders.fulfil_token,
+-- sync_blobs.empty. Worker juga membuat
 -- skema aditif ini sendiri secara idempoten (ensureSchema);
 -- migrations/0001-0855.sql untuk penerapan manual owner.
 -- Prinsip: server tidak menyimpan sesi Muse polos, password
@@ -22,7 +24,8 @@ CREATE TABLE IF NOT EXISTS users (
   email_verified_at INTEGER,
   password_hash TEXT,              -- null bila hanya Google
   created_at INTEGER NOT NULL,
-  deleted_at INTEGER
+  deleted_at INTEGER,
+  auth_epoch INTEGER NOT NULL DEFAULT 0 -- naik tiap reset/verify
 );
 
 CREATE TABLE IF NOT EXISTS identities (
@@ -41,7 +44,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL,     -- absolut 30 hari
   revoked_at INTEGER,
   auth_at INTEGER,                 -- login/re-auth terakhir (aksi destruktif)
-  last_seen_at INTEGER             -- idle timeout 14 hari
+  last_seen_at INTEGER,            -- idle timeout 14 hari
+  auth_epoch INTEGER NOT NULL DEFAULT 0 -- wajib = users.auth_epoch
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
@@ -75,7 +79,8 @@ CREATE TABLE IF NOT EXISTS orders (
   status TEXT NOT NULL DEFAULT 'pending', -- pending|paid|expired|refunded
   lynk_ref_id TEXT UNIQUE,
   created_at INTEGER NOT NULL,
-  paid_at INTEGER
+  paid_at INTEGER,
+  fulfil_token TEXT                -- token transisi webhook pemenang
 );
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status,created_at);
@@ -102,7 +107,8 @@ CREATE TABLE IF NOT EXISTS sync_blobs (
   ciphertext TEXT NOT NULL,        -- base64url AES-256-GCM, payload maks ~384 KiB
   metadata TEXT NOT NULL,          -- JSON {v:2,cipher,linkId,nonce}
   blob_version INTEGER NOT NULL,   -- monoton naik, anti rollback diam-diam
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  empty INTEGER NOT NULL DEFAULT 0 -- save kosong: tidak blokir klaim
 );
 
 -- Bukti hapus lama (satu slot): hanya sumber backfill migrasi

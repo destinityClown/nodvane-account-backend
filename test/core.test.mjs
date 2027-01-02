@@ -187,7 +187,7 @@ test("kosong menyeluruh: Muse + external + cookie + profil + kunci asing", () =>
   assert.equal(syncPayloadCounts({ ...empty, accounts: [1] }).empty, false);
   assert.equal(syncPayloadCounts({ ...empty, externalAgents: [1] }).empty, false);
   assert.equal(syncPayloadCounts({ ...empty, accountCookies: { a: "x" } }).empty, false);
-  assert.equal(syncPayloadCounts({ ...empty, profile: { name: "Limes" } }).empty, false);
+  assert.equal(syncPayloadCounts({ ...empty, profile: { name: "Limes" } }).empty, true); // profil-saja = kosong ketat
   assert.equal(syncPayloadCounts({ ...empty, profile: { name: "" } }).empty, true);
   assert.equal(syncPayloadCounts({ ...empty, asing: { isi: 1 } }).empty, false);
   assert.deepEqual(syncPayloadCounts({ accounts: [1, 2], externalAgents: [1],
@@ -204,6 +204,11 @@ test("stamp owner klien wajib cocok sesi; AAD v3 memuat metadata+owner", async (
   assert.equal(validateSyncPayload(
     JSON.stringify({ accounts: [], ownerAccountId: "user-1",
       ownerEmailMasked: "u**@example.com" }), "user-1", "u**@example.com"), null);
+  // Mask-only (tanpa accountId) bukan identitas: ditolak walau
+  // masknya sama persis dengan sesi login.
+  assert.ok(validateSyncPayload(
+    JSON.stringify({ accounts: [], ownerEmailMasked: "u**@example.com" }),
+    "user-1", "u**@example.com"));
   const key = parseSyncEncryptionKey(Buffer.alloc(32, 7).toString("base64"));
   const counts = { accounts: 1, externalAgents: 0, hasProfile: false, empty: false };
   const aad = syncAad("user-1", "a".repeat(32), 3, syncMetaExtra(counts, "user-1"));

@@ -1,105 +1,100 @@
-        // Race buat akun email sama: pakai baris pemenang.
-        user = await env.DB.prepare(
-          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-        if (!user) throw new HttpError(500, "kesalahan server");
-        if (!user.email_verified_at) {
-          await env.DB.prepare(
-            "UPDATE users SET email_verified_at=?,password_hash=NULL WHERE id=?")
-            .bind(nowSec(), user.id).run();
-          user.email_verified_at = nowSec();
-        }
-      }
-    }
-    try {
-      await env.DB.prepare(
-        "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
-      ).bind(payload.sub, user.id, nowSec()).run();
-    } catch {
-      // Race taut identity: subjek sudah tertaut; login sebagai
-      // pemilik tautan itu (identity adalah kunci, bukan email).
-      ident = await findIdent();
-      if (!ident) throw new HttpError(500, "kesalahan server");
-      if (ident.user_id !== user.id) {
-        user = await env.DB.prepare(
-          "SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
-          .bind(ident.user_id).first();
-        if (!user) return err(401, "akun tidak aktif");
-      }
-    }
-  }
-  const token = await createSession(env, user.id);
-  await audit(env, user.id, "login_google");
+  // saja: status + waktu tidak membedakan keberadaan akun.
+  const ok = await verifyPassword(b.password, user?.password_hash ?? DUMMY_PASSWORD_HASH);
+  if (!user?.password_hash || !ok) return err(401, "email atau password salah");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const token = await createSession(env, user.id, user.auth_epoch ?? 0);
+  if (!token) return err(401, "email atau password salah");
+  await audit(env, user.id, "login_email");
   return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
 }
 
-async function checkout(req, env, user) {
+// Verifikasi ID token Google RS256 terhadap JWKS Google. aud wajib
+// GOOGLE_CLIENT_ID owner; tanpa itu endpoint tertutup.
+let jwksCache = { clientId: null, at: 0, keys: [] };
+let jwksUnknownKidRefreshAt = 0;
+async function googleLogin(req, env) {
+  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
+  const ip = clientIp(req);
+  if (!(await rateLimits(env, [[`google-ip:${ip}`, 120]])))
+    return err(429, "terlalu sering");
   const b = await bodyJson(req);
-  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
-  if (!plan) return err(400, "plan tidak dikenal");
-  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
-  const base = planConfig(env, plan.id).url;
-  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
-  // memblokir plan yang sudah siap. planConfig sudah mewajibkan
-  // host Lynk resmi.
-  if (!planCheckoutReady(env, plan.id) || !base)
-    return err(501, "pembayaran belum dikonfigurasi");
-  const checkoutUrl = (orderId) => {
-    const url = new URL(base);
-    url.searchParams.set("utm_source", "nodvane");
-    url.searchParams.set("utm_content", orderId);
-    return url.toString();
+  if (typeof b?.idToken !== "string" || b.idToken.length > 8192)
+    return err(400, "token tidak valid");
+  const parts = b.idToken.split(".");
+  if (parts.length !== 3 || parts.some((p) => !p)) return err(400, "token tidak valid");
+  const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
+  let header, payload;
+  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return err(400, "token tidak valid"); }
+  if (!validateGoogleClaims(header, payload, env.GOOGLE_CLIENT_ID, nowSec(), b?.nonce ?? null))
+    return err(401, "token ditolak");
+  // kid tak dikenal pada cache segar = kemungkinan rotasi kunci:
+  // refresh JWKS sekali, lalu cooldown 5 menit untuk kid asing
+  // berikutnya supaya kid acak tidak memicu fetch berulang.
+  const fetchJwks = async () => {
+    try {
+      const r = await fetchWithTimeout(env, "https://www.googleapis.com/oauth2/v3/certs");
+      if (!r.ok) return false;
+      const data = await r.json();
+      if (!Array.isArray(data?.keys)) return false;
+      jwksCache = { clientId: env.GOOGLE_CLIENT_ID, at: Date.now(), keys: data.keys.slice(0, 32) };
+      return true;
+    } catch { return false; }
   };
-  const currentEnt = await entitlement(env, user.id);
-  // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
-  if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
-    return err(409, "Premium permanen sudah aktif");
-  // Order pending segar plan ini dipakai ulang, bukan order kedua
-  // yang bisa ikut terbayar (dobel bayar). Pending kedaluwarsa /
-  // harga snapshot beda ditutup, order baru dibuat.
-  const pending = await env.DB.prepare(
-    "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
-    "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
-  if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
-      pending.price_idr === plan.priceIdr) {
-    return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
-      checkoutUrl: checkoutUrl(pending.id), reused: true });
+  if (jwksCache.clientId !== env.GOOGLE_CLIENT_ID) {
+    jwksCache = { clientId: env.GOOGLE_CLIENT_ID, at: 0, keys: [] };
+    jwksUnknownKidRefreshAt = 0;
   }
-  if (pending) await env.DB.prepare(
-    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-    .bind(pending.id).run();
-  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
-  const orderId = randomToken(18);
+  let refreshed = false;
+  if (Date.now() - jwksCache.at > 3600e3) {
+    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    refreshed = true;
+  }
+  let jwk = jwksCache.keys.find((k) => k?.kid === header.kid);
+  if (!jwk && !refreshed) {
+    if (Date.now() - jwksUnknownKidRefreshAt < 300e3)
+      return err(401, "kunci google tidak dikenal");
+    jwksUnknownKidRefreshAt = Date.now();
+    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    jwk = jwksCache.keys.find((k) => k?.kid === header.kid);
+  }
+  if (!jwk) return err(401, "kunci google tidak dikenal");
+  let ok = false;
+  try {
+    const key = await crypto.subtle.importKey("jwk", jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key,
+      base64UrlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  } catch { return err(401, "tanda tangan google tidak valid"); }
+  if (!ok) return err(401, "tanda tangan google tidak valid");
+  // ID token sekali pakai: token bocor yang sudah dipakai sah
+  // tidak bisa di-replay sampai exp.
   try {
     await env.DB.prepare(
-      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
-    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
-  } catch {
-    // Race dua checkout bersamaan: unique pending menang satu,
-    // yang kalah memakai order pemenang, bukan order kedua.
-    const winner = await env.DB.prepare(
-      "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
-      "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
-    if (!winner) throw new HttpError(500, "checkout gagal");
-    return json({ orderId: winner.id, plan: plan.id, priceIdr: winner.price_idr,
-      checkoutUrl: checkoutUrl(winner.id), reused: true });
-  }
-  await audit(env, user.id, "checkout_create", plan.id);
-  return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr,
-    checkoutUrl: checkoutUrl(orderId) });
-}
-
-// Body webhook dibaca longgar: JSON, form-urlencoded, atau kosong,
-// tetap dengan cap streaming. Ping Test URL Lynk tidak membawa
-// signature; ping dikenali dari event test ATAU ketiadaan total
-// field pembayaran + signature, dan tidak mengubah apa pun.
-// Event pembayaran wajib signature v2 (HMAC raw body); v1 mati.
-async function webhookBody(req) {
-  const text = await readBodyCapped(req, WEBHOOK_BODY_MAX_BYTES);
-  const meta = { bodyChars: text.length, parse: "empty" };
-  if (!text.trim()) return { body: {}, meta, raw: text };
-  try {
-    const v = JSON.parse(text);
-    meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
-    return { body: v && typeof v === "object" ? v : {}, meta, raw: text };
-  } catch {
-    meta.parse = "form";
+      "INSERT INTO google_token_replays(token_hash,expires_at) VALUES(?,?)"
+    ).bind(await sha256Hex(b.idToken), payload.exp).run();
+  } catch { return err(401, "token ditolak"); }
+  const email = normalizeEmail(payload.email);
+  const findIdent = () => env.DB.prepare(
+    "SELECT user_id FROM identities WHERE provider='google' AND subject=?")
+    .bind(payload.sub).first();
+  let ident = await findIdent();
+  let user;
+  if (ident) {
+    user = await env.DB.prepare("SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
+      .bind(ident.user_id).first();
+    if (!user) return err(401, "akun tidak aktif");
+  } else {
+    user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL")
+      .bind(email).first();
+    if (user && !user.email_verified_at) {
+      // Google membuktikan kepemilikan mailbox: akun belum
+      // terverifikasi (mungkin pre-hijack) diverifikasi, password
+      // awal yang belum terbukti pemiliknya dihapus, sesi lama
+      // dicabut + epoch naik, lalu ditaut.
+      const claimed = await env.DB.prepare(
+        "UPDATE users SET email_verified_at=?,password_hash=NULL," +
+        "auth_epoch=COALESCE(auth_epoch,0)+1 WHERE id=? RETURNING auth_epoch")
+        .bind(nowSec(), user.id).first();
+      await env.DB.prepare(
+        "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+        .bind(nowSec(), user.id).run();

@@ -1,102 +1,89 @@
-  const existing = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  const nextVersion = generation + 1;
-  const { ciphertext, nonce } = await encryptSyncPayload(
-    key, user.id, stampedPayload,
-    syncAad(user.id, b.linkId, nextVersion, syncMetaExtra(counts, user.id)));
-  const metadata = JSON.stringify({ v: 2, cipher: "aes-256-gcm",
-    linkId: b.linkId, nonce, aad: 3, accounts: counts.accounts,
-    externalAgents: counts.externalAgents, profile: counts.hasProfile,
-    empty: counts.empty });
-  const at = nowSec();
-  const bumpState = env.DB.prepare(
-    "UPDATE sync_state SET generation=generation+1 WHERE user_id=? AND generation=? " +
-    "AND EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=? AND blob_version=?)")
-    .bind(user.id, generation, user.id, nextVersion);
+    // Stacking di SQL agar dua monthly bersamaan (order beda)
+    // tidak saling menimpa. version naik untuk CAS refund.
+    env.DB.prepare(
+      "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at,version) " +
+      "SELECT ?,?,?,NULL,NULL,?,1 WHERE EXISTS(SELECT 1 FROM orders WHERE id=? AND status='paid' AND fulfil_token=?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET " +
+      "plan=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN 'permanent' ELSE excluded.plan END," +
+      "premium_until=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN NULL " +
+      "WHEN excluded.plan='permanent' THEN NULL " +
+      "WHEN entitlements.plan='monthly' AND entitlements.revoked_at IS NULL AND entitlements.premium_until>? " +
+      "THEN entitlements.premium_until+2592000 ELSE excluded.premium_until END," +
+      "revoked_at=NULL,revoke_reason=NULL,updated_at=excluded.updated_at," +
+      "version=entitlements.version+1"
+    ).bind(order.user_id, order.plan,
+      order.plan === "permanent" ? null : paidAt + 2592000, paidAt,
+      order.id, fulfilToken, paidAt),
+    // Permanen aktif: pending bulanan lama ditutup di transaksi
+    // yang sama, linknya tidak bisa dibayar dobel sesudah ini.
+    env.DB.prepare(
+      "UPDATE orders SET status='expired' WHERE user_id=? AND plan='monthly' " +
+      "AND status='pending' AND ?='permanent' AND EXISTS(SELECT 1 FROM orders " +
+      "WHERE id=? AND status='paid' AND fulfil_token=?)")
+      .bind(order.user_id, order.plan, order.id, fulfilToken),
+    env.DB.prepare(
+      "INSERT INTO payment_events(message_id,order_id,event,result,received_at) " +
+      "SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM orders " +
+      "WHERE id=? AND status='paid' AND fulfil_token=?) " +
+      "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
+      "result=excluded.result,received_at=excluded.received_at " +
+      "WHERE payment_events.result='rejected'"
+    ).bind(String(p.messageId), order.id, p.event, "applied", nowSec(),
+      order.id, fulfilToken),
+  ]);
+  if (changesOf(results?.[0]) !== 1) {
+    // Kalah race: order yang kini paid = duplicate idempoten
+    // (200, tanpa entitlement tambahan); selain itu ditolak.
+    // Record tidak menimpa 'applied' milik pemenang.
+    const nowOrder = await env.DB.prepare(
+      "SELECT status FROM orders WHERE id=?").bind(order.id).first();
+    if (nowOrder?.status === "paid") {
+      await record("duplicate");
+      return reply("duplicate", json({ ok: true, duplicate: true }));
+    }
+    await record("rejected");
+    return reply("rejected_race", err(422, "order tidak lagi pending"));
+  }
+  await audit(env, order.user_id,
+    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
+    order.plan);
+  return reply("applied", json({ ok: true,
+    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
+}
 
-  if (existing) {
-    const cls = classifySyncMetadata(existing.metadata);
-    if (cls.kind === "legacy") {
-      await audit(env, user.id, "sync_put_conflict", "legacy");
-      return err(409, "sesi lama, taut ulang");
-    }
-    if (cls.linkId !== b.linkId) {
-      await audit(env, user.id, "sync_put_conflict", "link-beda");
-      return err(409, "sesi sudah tertaut");
-    }
-    if (expected.value !== existing.blob_version || expected.value !== generation) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
-    }
-    // Guard dekripsi: save lama wajib terbaca dan kekosongannya
-    // dinilai dari isi terdekripsi, bukan metadata yang bisa
-    // diubah tulis DB terbatas. Tidak terbaca = taut ulang.
-    let existingCounts;
-    try {
-      existingCounts = syncPayloadCounts(
-        JSON.parse(await decryptBlob(env, user, existing, cls)));
-    } catch {
-      await audit(env, user.id, "sync_put_conflict", "tidak-terbaca");
-      return err(410, "sesi tersimpan tidak terbaca, taut ulang");
-    }
-    // Save kosong tidak menimpa save berisi atas kata klien saja
-    // (explicitEmpty diabaikan): wajib intent terbitan server
-    // yang terikat user+link+versi+hash payload dan sekali pakai.
-    const needsIntent = counts.empty && !existingCounts.empty;
-    let intentHash = null;
-    if (needsIntent) {
-      if (!intentToken) {
-        await audit(env, user.id, "sync_put_conflict", "kosong-menimpa-berisi");
-        return err(409, "sesi kosong tidak menimpa sesi berisi");
-      }
-      intentHash = await sha256Hex(intentToken);
-      const intent = await env.DB.prepare(
-        "SELECT token_hash FROM sync_empty_intents WHERE token_hash=? AND user_id=? " +
-        "AND link_id=? AND expected_version=? AND payload_hash=? " +
-        "AND used_at IS NULL AND expires_at>?")
-        .bind(intentHash, user.id, b.linkId, expected.value,
-          await sha256Hex(b.payload), at).first();
-      if (!intent) {
-        await audit(env, user.id, "sync_put_conflict", "intent-kosong-tidak-sah");
-        return err(409, "sesi kosong tidak menimpa sesi berisi");
-      }
-    }
-    const stmts = [];
-    if (needsIntent) stmts.push(env.DB.prepare(
-      "UPDATE sync_empty_intents SET used_at=? WHERE token_hash=? AND used_at IS NULL")
-      .bind(at, intentHash));
-    stmts.push(env.DB.prepare(
-      "UPDATE sync_blobs SET ciphertext=?,metadata=?,blob_version=?,updated_at=? " +
-      "WHERE user_id=? AND blob_version=? " +
-      "AND json_extract(metadata,'$.v')=2 AND json_extract(metadata,'$.linkId')=?" +
-      (needsIntent
-        ? " AND EXISTS(SELECT 1 FROM sync_empty_intents WHERE token_hash=? AND used_at IS NOT NULL)"
-        : ""))
-      .bind(...(needsIntent
-        ? [ciphertext, metadata, nextVersion, at, user.id, expected.value, b.linkId, intentHash]
-        : [ciphertext, metadata, nextVersion, at, user.id, expected.value, b.linkId])));
-    stmts.push(bumpState);
-    const results = await env.DB.batch(stmts);
-    if (changesOf(results?.[needsIntent ? 1 : 0]) !== 1) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      const now = await ensureSyncState(env, user.id);
-      return json({ error: "versi sesi berubah",
-        blobVersion: now?.generation ?? generation }, 409);
-    }
-  } else {
-    if (expected.value !== generation) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
-    }
-    const history = await env.DB.prepare(
-      "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
-      .bind(user.id, b.linkId).first();
-    if (history) {
-      await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
-      return err(409, "sesi sudah dihapus, taut ulang");
-    }
-    if (claimOwner) {
-      const ownerSave = await env.DB.prepare(
-        "SELECT u.id FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
-        "WHERE u.email=? AND u.id<>? AND u.deleted_at IS NULL LIMIT 1")
+// Sync sesi otomatis v2: multi-akun, tanpa tombol, tanpa
+// passphrase. Per akun Nodvane satu sesi Muse tertaut (linkId).
+// Server mengenkripsi payload AES-256-GCM (secret
+// SYNC_ENCRYPTION_KEY, AAD user+link+versi+metadata+owner) dan
+// hanya menyimpan ciphertext + metadata. BUKAN end-to-end:
+// operator pemegang secret + DB teknis bisa membuka isi sesi
+// (THREAT-MODEL.md). Secret hilang/invalid: 503, plaintext tidak
+// pernah disimpan sebagai gantinya.
+//
+// Generasi monotonik per user (sync_state.generation) tidak pernah
+// reset, termasuk sesudah DELETE: expectedVersion WAJIB sama
+// dengan generasi kini (0 hanya untuk user yang belum pernah
+// sync). Setiap linkId yang pernah dihapus masuk riwayat
+// (sync_link_history) dan tidak bisa hidup lagi lewat replay,
+// berapa pun link lain yang datang sesudahnya.
+//
+// Klaim basis lokal: PUT boleh membawa claimOwnerEmail (email
+// penuh pemilik basis lama, bukan tersamar) dan dinilai di semua
+// cabang (INSERT maupun UPDATE), atomik di pernyataan tulis:
+// save pemilik berisi yang dibuat di tengah tetap menang dan
+// PUT klaim ditolak 409 seragam "versi sesi berubah" (bukan
+// oracle). Save kosong pemilik tidak memblokir. Tidak ada
+// endpoint owner-check oracle.
+async function ensureSyncState(env, userId) {
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO sync_state(user_id,generation,deleted_at) VALUES(?," +
+      "COALESCE((SELECT blob_version FROM sync_blobs WHERE user_id=?),0)," +
+      "(SELECT deleted_at FROM sync_tombstones WHERE user_id=?))")
+      .bind(userId, userId, userId),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO sync_link_history(user_id,link_id,deleted_at) " +
+      "SELECT user_id,link_id,deleted_at FROM sync_tombstones " +
+      "WHERE user_id=? AND link_id IS NOT NULL").bind(userId),
+    // Generasi TIDAK direkonsiliasi naik dari blob_version: blob
+    // lama yang muncul lagi (restore parsial) sesudah DELETE

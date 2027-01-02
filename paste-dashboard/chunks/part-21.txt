@@ -1,0 +1,85 @@
+        return json({ ok: true, emailDelivery: "queued" }, 202);
+      }
+      if (req.method === "POST" && path === "/auth/reset") {
+        const b = await bodyJson(req);
+        if (!validNewPassword(b?.password))
+          return err(400, "password tidak valid");
+        if (!(await rateLimit(env, `reset-consume-ip:${clientIp(req)}`, 60)))
+          return err(429, "terlalu sering");
+        const userId = await consumeEmailToken(env, b?.token, "reset");
+        if (!userId) return err(400, "token tidak valid");
+        const passwordHash = await hashPassword(b.password);
+        // Reset membuktikan mailbox: email terverifikasi, epoch
+        // naik (sesi login konkuren password-lama tidak selamat),
+        // semua sesi dicabut, tautan Google dilepas (login Google
+        // berikutnya menaut ulang ke email terverifikasi ini).
+        // Sesi sync tersimpan tidak disentuh.
+        await env.DB.batch([
+          env.DB.prepare(
+            "UPDATE users SET password_hash=?,email_verified_at=COALESCE(email_verified_at,?)," +
+            "auth_epoch=COALESCE(auth_epoch,0)+1 WHERE id=?")
+            .bind(passwordHash, nowSec(), userId),
+          env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+            .bind(nowSec(), userId),
+          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(userId),
+        ]);
+        await audit(env, userId, "password_reset");
+        return json({ ok: true });
+      }
+      if (req.method === "POST" && path === "/admin/premium/revoke")
+        return await adminRevoke(req, env);
+
+      const user = await requireUser(req, env);
+      if (!user) return err(401, "belum masuk");
+      if (req.method === "GET" && path === "/me")
+        return json(mePayload(user, await entitlement(env, user.id)));
+      if (req.method === "POST" && path === "/auth/logout") {
+        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
+          .bind(nowSec(), user._token_hash).run();
+        return json({ ok: true });
+      }
+      if (req.method === "POST" && path === "/premium/checkout") return await checkout(req, env, user);
+      if (req.method === "GET" && path === "/premium/status")
+        return json(premiumStatus(await entitlement(env, user.id)));
+      const orderMatch = req.method === "GET" &&
+        path.match(/^\/premium\/orders\/([^/]+)$/);
+      if (orderMatch) {
+        // Hanya order milik sendiri; order orang lain = 404 sama
+        // seperti tidak ada (bukan oracle).
+        let orderId = orderMatch[1];
+        try { orderId = decodeURIComponent(orderId); } catch {}
+        const order = orderId.length <= 128 && await env.DB.prepare(
+          "SELECT * FROM orders WHERE id=? AND user_id=?").bind(orderId, user.id).first();
+        if (!order) return err(404, "order tidak dikenal");
+        const { status, reason } = orderStatusReason(order);
+        let finalReason = reason;
+        if (status === "pending") {
+          const last = await env.DB.prepare(
+            "SELECT result FROM payment_events WHERE order_id=? ORDER BY received_at DESC LIMIT 1")
+            .bind(order.id).first();
+          if (last?.result === "rejected") finalReason = "payment_rejected";
+        }
+        return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
+          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
+          200, NO_STORE);
+      }
+      if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
+      if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
+      if (req.method === "DELETE" && path === "/sync/session")
+        return await syncDelete(req, env, user);
+      if (req.method === "POST" && path === "/sync/session/empty-intent")
+        return await syncEmptyIntent(req, env, user);
+      if (req.method === "DELETE" && path === "/account") {
+        if (!(await rateLimit(env, `account-delete:${user.id}`, 5)))
+          return err(429, "terlalu sering");
+        const b = await bodyJson(req).catch(() => null);
+        if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sync_state WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sync_link_history WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sync_empty_intents WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM email_tokens WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),
+          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(user.id),

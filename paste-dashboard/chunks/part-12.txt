@@ -1,80 +1,99 @@
-  if (p.event === "payment.expired") {
-    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-      .bind(order.id).run();
-    await record("applied");
-    return reply("expired_applied", json({ ok: true }));
+      "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
+    if (!winner) throw new HttpError(500, "checkout gagal");
+    return json({ orderId: winner.id, plan: plan.id, priceIdr: winner.price_idr,
+      checkoutUrl: checkoutUrl(winner.id), reused: true });
   }
-  // Fail-closed: hanya order pending segar milik user aktif yang
-  // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
-  // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
-  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
-  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
-  if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }
-  if (order.status !== "pending") { await record("rejected"); return reply("rejected_status", err(422, "status order tidak dikenal")); }
-  if (nowSec() - order.created_at > ORDER_PENDING_TTL_SEC) {
-    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'").bind(order.id).run();
-    await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
-  }
-  const owner = await env.DB.prepare(
-    "SELECT id FROM users WHERE id=? AND deleted_at IS NULL").bind(order.user_id).first();
-  if (!owner) { await record("rejected"); return reply("rejected_user_deleted", err(422, "akun tidak aktif")); }
-  // Jumlah wajib customerPay rupiah utuh persis >= harga snapshot
-  // (payload nyata: customerPay = yang dibayar pelanggan,
-  // grandTotal bisa terpotong fee). Tanpa customerPay ditolak;
-  // tidak ada gerbang nominal tes di kode. Block wajib cocok
-  // konfigurasi plan pada field block resmi item bertoken.
-  const amount = Number(p.customerPay);
-  if (!Number.isInteger(amount) || amount < order.price_idr) {
-    await record("rejected");
-    return reply("rejected_amount", err(422, "jumlah tidak cocok"));
-  }
-  const expectedBlock = planConfig(env, order.plan).block;
-  const blockCandidates = Array.isArray(p.blockIds) ? p.blockIds : [];
-  if (!expectedBlock || !blockCandidates.includes(expectedBlock)) {
-    await record("rejected");
-    return reply("rejected_block", err(422, "produk tidak cocok"));
-  }
-  const paidAt = nowSec();
-  const duplicateEntitlement = (await entitlement(env, order.user_id))?.plan === "permanent";
-  const results = await env.DB.batch([
-    env.DB.prepare("UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=? WHERE id=? AND status='pending'")
-      .bind(String(p.refId), paidAt, order.id),
-    // Entitlement hanya bila transisi order benar-benar terjadi
-    // (race expired-vs-received tidak bocor), stacking di SQL agar
-    // dua monthly bersamaan tidak saling menimpa. version naik
-    // untuk CAS refund.
-    env.DB.prepare(
-      "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at,version) " +
-      "SELECT ?,?,?,NULL,NULL,?,1 WHERE EXISTS(SELECT 1 FROM orders WHERE id=? AND status='paid' AND lynk_ref_id=?) " +
-      "ON CONFLICT(user_id) DO UPDATE SET " +
-      "plan=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN 'permanent' ELSE excluded.plan END," +
-      "premium_until=CASE WHEN entitlements.plan='permanent' AND entitlements.revoked_at IS NULL THEN NULL " +
-      "WHEN excluded.plan='permanent' THEN NULL " +
-      "WHEN entitlements.plan='monthly' AND entitlements.revoked_at IS NULL AND entitlements.premium_until>? " +
-      "THEN entitlements.premium_until+2592000 ELSE excluded.premium_until END," +
-      "revoked_at=NULL,revoke_reason=NULL,updated_at=excluded.updated_at," +
-      "version=entitlements.version+1"
-    ).bind(order.user_id, order.plan,
-      order.plan === "permanent" ? null : paidAt + 2592000, paidAt,
-      order.id, String(p.refId), paidAt),
-    env.DB.prepare(
-      "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
-      "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
-      "result=excluded.result,received_at=excluded.received_at"
-    ).bind(String(p.messageId), order.id, p.event, "applied", nowSec()),
-  ]);
-  if (changesOf(results?.[0]) !== 1) {
-    await record("rejected");
-    return reply("rejected_race", err(422, "order tidak lagi pending"));
-  }
-  await audit(env, order.user_id,
-    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
-    order.plan);
-  return reply("applied", json({ ok: true,
-    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
+  await audit(env, user.id, "checkout_create", plan.id);
+  return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr,
+    checkoutUrl: checkoutUrl(orderId) });
 }
 
-// Sync sesi otomatis v2: multi-akun, tanpa tombol, tanpa
-// passphrase. Per akun Nodvane satu sesi Muse tertaut (linkId).
-// Server mengenkripsi payload AES-256-GCM (secret
-// SYNC_ENCRYPTION_KEY, AAD user+link+versi+metadata+owner) dan
+// Body webhook dibaca longgar: JSON, form-urlencoded, atau kosong,
+// tetap dengan cap streaming. Ping Test URL Lynk tidak membawa
+// signature; ping dikenali dari event test ATAU ketiadaan total
+// field pembayaran + signature, dan tidak mengubah apa pun.
+// Event pembayaran wajib signature v2 (HMAC raw body); v1 mati.
+async function webhookBody(req) {
+  const text = await readBodyCapped(req, WEBHOOK_BODY_MAX_BYTES);
+  const meta = { bodyChars: text.length, parse: "empty" };
+  if (!text.trim()) return { body: {}, meta, raw: text };
+  try {
+    const v = JSON.parse(text);
+    meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
+    return { body: v && typeof v === "object" ? v : {}, meta, raw: text };
+  } catch {
+    meta.parse = "form";
+    return { body: Object.fromEntries(new URLSearchParams(text)), meta, raw: text };
+  }
+}
+const LYNK_TEST_EVENTS = new Set(
+  ["test_event", "test", "ping", "test.ping", "webhook.test", "webhook_test"]);
+
+// Diagnostik webhook: bentuk payload saja (nama field/tipe/panjang,
+// kehadiran field, panjang signature) — nilai payload, email,
+// token, dan signature tidak pernah dicatat. Audit D1 disampling
+// 30/jam supaya endpoint publik tidak mengisi DB; ping tidak
+// dicatat. Kegagalan pencatatan tidak menggagalkan webhook.
+async function logWebhookDiag(env, diag) {
+  if (diag.outcome === "test") return;
+  try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
+  try {
+    if (await rateLimit(env, "lynk-diag", 30))
+      await env.DB.prepare(
+        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
+      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
+  } catch {}
+}
+
+async function lynkWebhook(req, env) {
+  const ip = clientIp(req);
+  // Tanpa bucket global: flood pihak ketiga tidak boleh membuat
+  // webhook Lynk sah kena 429. Per-IP tetap membatasi banjir.
+  if (!(await rateLimits(env, [[`webhook-ip:${ip}`, 3000]])))
+    return err(429, "terlalu sering");
+  const { body, meta, raw } = await webhookBody(req);
+  const p = parseLynkWebhook(body);
+  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
+  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
+  const diag = {
+    method: req.method,
+    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
+    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
+    ...meta,
+    event: safeEventName(p.event),
+    fields: {
+      messageId: p.messageId == null ? null : typeof p.messageId,
+      refId: p.refId == null ? null : typeof p.refId,
+      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
+      blockId: p.blockId != null, orderToken: p.orderToken != null,
+      customerPay: p.customerPay == null ? null : typeof p.customerPay,
+    },
+    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
+    timestampPresent: !!timestamp,
+    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
+    shape: payloadShape(body).slice(0, 1200),
+  };
+  const reply = async (outcome, response) => {
+    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
+    return response;
+  };
+  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
+  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
+  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !givenV2))
+    return reply("test", json({ ok: true, test: true }));
+  if (!env.LYNK_MERCHANT_KEY)
+    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
+  const idOk = (v) => (typeof v === "string" || typeof v === "number") &&
+    String(v).length >= 1 && String(v).length <= 128;
+  if (!idOk(p.messageId) || !idOk(p.refId) || p.grandTotal == null)
+    return reply("missing_fields", err(400, "field webhook kurang"));
+  // Hanya v2: HMAC timestamp+newline+raw body, toleransi 5 menit.
+  // Delivery tanpa header v2 (termasuk signature v1 lama) ditolak.
+  if (!givenV2 || !timestamp ||
+      !(await verifyLynkSignatureV2(timestamp, raw, givenV2, env.LYNK_MERCHANT_KEY)))
+    return reply("bad_signature_v2", err(401, "tanda tangan tidak valid"));
+  diag.signatureVersion = "v2";
+  // Sample Test URL: payment.received bertanda TEST, signed seperti
+  // asli. Jawab 200 sesudah signature lolos, jangan fulfil.
+  if (p.messageTitle === "TEST Webhook POST")
+    return reply("test_signed", json({ ok: true, test: true }));

@@ -1,3 +1,19 @@
+    try { return Object.fromEntries(new URLSearchParams(v)); } catch {}
+  }
+  return {};
+}
+function normalizeEvent(v) {
+  if (typeof v !== "string") return null;
+  const e = v.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (e === "payment_received") return "payment.received";
+  if (e === "payment_expired") return "payment.expired";
+  return e || null;
+}
+function parseLynkWebhook(body) {
+  const root = asObject(body);
+  const data = asObject(root.data ?? root);
+  const md = asObject(data.message_data ?? data.messageData ?? root.message_data);
+  const totals = asObject(md.totals ?? data.totals ?? root.totals);
   let items = md.items ?? data.items ?? root.items ?? [];
   if (typeof items === "string") items = asObject(items);
   if (items && !Array.isArray(items)) items = [items];
@@ -84,14 +100,3 @@ function validSyncLinkId(v) {
 function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMasked = null) {
   if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
   let parsed;
-  try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-    return "payload wajib objek JSON";
-  if (!Array.isArray(parsed.accounts)) return "payload sesi tidak valid";
-  if (parsed.externalAgents !== undefined && !Array.isArray(parsed.externalAgents))
-    return "payload sesi tidak valid";
-  if (parsed.accountCookies !== undefined &&
-      (!parsed.accountCookies || typeof parsed.accountCookies !== "object" ||
-       Array.isArray(parsed.accountCookies)))
-    return "payload sesi tidak valid";
-  if (parsed.profile !== undefined &&

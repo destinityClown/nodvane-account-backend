@@ -1,3 +1,29 @@
+  try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return "payload wajib objek JSON";
+  if (!Array.isArray(parsed.accounts)) return "payload sesi tidak valid";
+  if (parsed.externalAgents !== undefined && !Array.isArray(parsed.externalAgents))
+    return "payload sesi tidak valid";
+  // Elemen sesi/agent wajib objek berisi atau string tak-kosong:
+  // [null]/[{}]/[""] adalah set kosong menyamar, bukan sesi, dan
+  // tidak boleh melewati gerbang intent pengosongan.
+  const validElement = (v) =>
+    (typeof v === "string" && v.trim() !== "") ||
+    (v !== null && typeof v === "object" && !Array.isArray(v) &&
+      Object.values(v).some((x) => x !== null && x !== undefined &&
+        x !== "" && x !== false &&
+        !(Array.isArray(x) && x.length === 0) &&
+        !(x !== null && typeof x === "object" && !Array.isArray(x) &&
+          Object.keys(x).length === 0)));
+  if (!parsed.accounts.every(validElement)) return "payload sesi tidak valid";
+  if (parsed.externalAgents !== undefined &&
+      !parsed.externalAgents.every(validElement))
+    return "payload sesi tidak valid";
+  if (parsed.accountCookies !== undefined &&
+      (!parsed.accountCookies || typeof parsed.accountCookies !== "object" ||
+       Array.isArray(parsed.accountCookies)))
+    return "payload sesi tidak valid";
+  if (parsed.profile !== undefined &&
       (!parsed.profile || typeof parsed.profile !== "object" ||
        Array.isArray(parsed.profile)))
     return "payload sesi tidak valid";
@@ -7,12 +33,16 @@
     return "payload sesi tidak valid";
   // Stamp owner buatan klien tidak dipercaya: bila hadir wajib
   // cocok persis sesi login; server menimpa stamp-nya sendiri.
+  // Mask BUKAN identitas (dua email bisa bermask sama): payload
+  // berstamp mask tanpa ownerAccountId yang cocok ditolak di
+  // semua cabang, tidak dicuci jadi milik akun bermask sama.
   if (parsed.ownerAccountId !== undefined &&
       (typeof parsed.ownerAccountId !== "string" ||
        (ownerAccountId && parsed.ownerAccountId !== ownerAccountId)))
     return "payload bukan milik akun ini";
   if (parsed.ownerEmailMasked !== undefined &&
       (typeof parsed.ownerEmailMasked !== "string" ||
+       parsed.ownerAccountId === undefined ||
        (ownerEmailMasked && parsed.ownerEmailMasked !== ownerEmailMasked)))
     return "payload bukan milik akun ini";
   return null;
@@ -26,76 +56,38 @@ const meaningful = (v) => {
 const SYNC_KNOWN_KEYS = new Set(["schemaVersion", "exportedAtMs", "sourcePlatform",
   "accounts", "externalAgents", "accountCookies", "profile", "profileReset",
   "ownerAccountId", "ownerEmailMasked"]);
-// "Kosong" menyeluruh: sesi Muse + agent eksternal + cookie +
-// profil berharga + kunci tak dikenal berisi. Set kosong akun
-// kedua (accounts/externalAgents [], profile {}, profileReset)
-// adalah satu-satunya bentuk kosong yang sah.
+// "Kosong" ketat untuk gerbang destruktif: tidak ada sesi Muse
+// bermakna, agent eksternal bermakna, cookie bermakna, atau
+// kunci tak dikenal berisi. Elemen [null]/[{}]/[""] tidak
+// dihitung sesi. Profil SAJA (tanpa sesi/agent/cookie) juga
+// kosong: menimpa save berisi dengan profil saja menghapus sesi
+// tersimpan, jadi wajib intent+re-auth sama seperti set kosong.
+// Profil tetap dilaporkan (hasProfile) untuk metadata/AAD.
+const meaningfulElement = (v) => {
+  if (typeof v === "string") return v.trim() !== "";
+  if (v !== null && typeof v === "object" && !Array.isArray(v))
+    return Object.values(v).some(meaningful);
+  return meaningful(v); // angka/true warisan: konservatif berisi
+};
 function syncPayloadCounts(parsed) {
   const profile = parsed?.profile && typeof parsed.profile === "object" &&
     !Array.isArray(parsed.profile) ? parsed.profile : {};
   const hasProfile = Object.values(profile).some(meaningful);
-  const cookies = parsed?.accountCookies && typeof parsed.accountCookies === "object"
-    ? Object.keys(parsed.accountCookies).length : 0;
+  const cookies = parsed?.accountCookies && typeof parsed.accountCookies === "object" &&
+      !Array.isArray(parsed.accountCookies)
+    ? Object.values(parsed.accountCookies).filter(meaningful).length : 0;
   const unknown = parsed && typeof parsed === "object"
     ? Object.entries(parsed).some(([k, v]) => !SYNC_KNOWN_KEYS.has(k) && meaningful(v))
     : false;
-  const accounts = Array.isArray(parsed?.accounts) ? parsed.accounts.length : 0;
+  const accounts = Array.isArray(parsed?.accounts)
+    ? parsed.accounts.filter(meaningfulElement).length : 0;
   const externalAgents = Array.isArray(parsed?.externalAgents)
-    ? parsed.externalAgents.length : 0;
+    ? parsed.externalAgents.filter(meaningfulElement).length : 0;
   return { accounts, externalAgents, hasProfile,
     empty: accounts === 0 && externalAgents === 0 && cookies === 0 &&
-      !hasProfile && !unknown };
+      !unknown };
 }
 // Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
 // 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
 // tidak pernah menyimpan plaintext sebagai gantinya.
 function parseSyncEncryptionKey(value) {
-  if (typeof value !== "string") return null;
-  const t = value.trim();
-  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(t) || t.length % 4 === 1) return null;
-  try {
-    const bytes = base64UrlDecode(t);
-    return bytes.length === 32 ? bytes : null;
-  } catch { return null; }
-}
-async function syncCryptoKey(keyBytes, usage) {
-  return crypto.subtle.importKey("raw", keyBytes,
-    { name: "AES-GCM" }, false, [usage]);
-}
-// AAD tulisan baru (metadata aad:3) = user_id + linkId +
-// blob_version + metadata hitungan/kosong/profil + owner:
-// ciphertext tidak bisa dipindah antar user/tautan, di-rollback,
-// atau metadata hitungannya diubah untuk meloloskan PUT kosong.
-// Blob aad:2 (user+link+versi) dan blob lama tanpa aad (user_id
-// saja) tetap bisa dibaca, termigrasi ke aad:3 pada PUT berikut.
-function syncAad(userId, linkId, blobVersion, metaExtra = "") {
-  return metaExtra
-    ? `nodvane-sync-v3\n${userId}\n${linkId}\n${blobVersion}\n${metaExtra}`
-    : `nodvane-sync-v2\n${userId}\n${linkId}\n${blobVersion}`;
-}
-function syncMetaExtra(counts, ownerAccountId) {
-  return `${counts.accounts},${counts.externalAgents},` +
-    `${counts.hasProfile ? 1 : 0},${counts.empty ? 1 : 0},${ownerAccountId}`;
-}
-async function encryptSyncPayload(keyBytes, userId, payload, aad = null) {
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const key = await syncCryptoKey(keyBytes, "encrypt");
-  const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce,
-      additionalData: enc.encode(aad ?? String(userId)) },
-    key, enc.encode(payload));
-  return { ciphertext: base64UrlEncode(new Uint8Array(ct)),
-    nonce: base64UrlEncode(nonce) };
-}
-async function decryptSyncPayload(keyBytes, userId, ciphertext, nonce, aad = null) {
-  const key = await syncCryptoKey(keyBytes, "decrypt");
-  const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: base64UrlDecode(nonce),
-      additionalData: enc.encode(aad ?? String(userId)) },
-    key, base64UrlDecode(ciphertext));
-  return new TextDecoder().decode(pt);
-}
-// Klasifikasi metadata blob tersimpan. v2 = format sync otomatis
-// sekarang. Selain itu (v1 passphrase/KDF lama, metadata rusak
-// atau tak dikenal) = legacy: tidak dibaca, tidak ditimpa,
-// user taut ulang sesudah DELETE eksplisit.
