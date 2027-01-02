@@ -1,97 +1,100 @@
-      "WHERE user_id=? AND generation=? AND NOT EXISTS(" +
-      "SELECT 1 FROM sync_blobs WHERE user_id=?)")
-      .bind(at, user.id, expected.value, user.id),
-    env.DB.prepare(
-      "DELETE FROM sync_empty_intents WHERE user_id=? AND EXISTS(" +
-      "SELECT 1 FROM sync_state WHERE user_id=? AND generation=?)")
-      .bind(user.id, user.id, expected.value + 1),
-  ]);
-  if (changesOf(results?.[2]) !== 1) {
-    const now = await ensureSyncState(env, user.id);
-    await audit(env, user.id, "sync_delete_conflict", "cas-race");
-    return syncVersionConflict(now?.generation ?? generation);
+    .map((v) => sha256Hex(`nodvane-fp-v1:${v}`)));
+  if (await fingerprintBlocked(env, fpHashes, user.id)) {
+    await audit(env, user.id, "sync_put_conflict", "fingerprint-pemilik-lain");
+    return syncVersionConflict(generation);
   }
-  await audit(env, user.id, "sync_deleted");
-  return json({ ok: true, deletedAt: at, blobVersion: expected.value + 1,
-    backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
-}
-
-// Refund/chargeback manual owner (Lynk resmi hanya
-// payment.received/expired). Entitlement dihitung ulang dari
-// order paid tersisa dengan CAS version: dua refund bersamaan
-// tidak bisa menulis entitlement basi yang menghidupkan Premium.
-async function adminRevoke(req, env) {
-  // Fail-closed: ADMIN_TOKEN hilang/lemah (<32 karakter) =
-  // refund manual tidak tersedia sama sekali (503), token lemah
-  // pilihan owner tidak bisa di-brute-force terdistribusi.
-  // Token kuat acak membuat bucket fail global tidak perlu
-  // (bucket global hanya jadi tuas DoS mengunci owner).
-  const adminToken = typeof env.ADMIN_TOKEN === "string"
-    ? env.ADMIN_TOKEN.trim() : "";
-  if (adminToken.length < 32)
-    return err(503, "admin belum dikonfigurasi");
-  // Bucket attempt atomik per IP (satu pernyataan, tanpa TOCTOU
-  // cek-lalu-increment): maks 60 percobaan/jam/IP.
-  const ip = clientIp(req);
-  if (!(await rateLimit(env, `admin-attempt:${ip}`, 60)))
-    return err(429, "terlalu sering");
-  const givenHash = await sha256Hex(req.headers.get("x-admin-token") ?? "");
-  const expectedHash = await sha256Hex(adminToken);
-  if (!timingSafeEqual(givenHash, expectedHash))
-    return err(401, "ditolak");
-  if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
-  const b = await bodyJson(req);
-  if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
-    return err(400, "orderId wajib");
-  const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
-  if (!order) return err(404, "order tidak dikenal");
-  // Uang masuk tanpa fulfilment (expired dibayar telat) yang sudah
-  // di-refund manual di Lynk: tandai refunded, entitlement utuh.
-  if (order.status === "expired" ||
-      (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
-    await env.DB.prepare(
-      "UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
-      .bind(order.id).run();
-    await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
-    return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
-  }
-  if (order.status !== "paid" && order.status !== "refunded")
-    return err(409, "order belum paid");
-  let transitioned = false;
-  if (order.status === "paid") {
-    const res = await env.DB.prepare(
-      "UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
-      .bind(order.id).run();
-    transitioned = changesOf(res) === 1;
-  }
-  const reason = String(b?.reason ?? "refund").slice(0, 100);
-  let next = null;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const paidOrders = await env.DB.prepare(
-      "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
-      "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
-    next = recomputeEntitlement(paidOrders.results ?? paidOrders);
-    const current = await entitlement(env, order.user_id);
-    const at = nowSec();
-    let res;
-    if (!current) {
-      try {
-        res = await env.DB.prepare(
-          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at,version) " +
-          "VALUES(?,?,?,?,?,?,1)")
-          .bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
-            next ? null : at, next ? null : reason, at).run();
-      } catch { continue; } // race insert: ulangi sebagai CAS update
-    } else {
-      res = await env.DB.prepare(
-        "UPDATE entitlements SET plan=?,premium_until=?,revoked_at=?,revoke_reason=?," +
-        "updated_at=?,version=version+1 WHERE user_id=? AND version=?")
-        .bind(next?.plan ?? order.plan, next?.premium_until ?? null,
-          next ? null : at, next ? null : reason, at,
-          order.user_id, current.version ?? 0).run();
+  const nextVersion = generation + 1;
+  const { ciphertext, nonce } = await encryptSyncPayload(
+    key, user.id, stampedPayload,
+    syncAad(user.id, b.linkId, nextVersion, syncMetaExtra(counts, user.id)));
+  const metadata = JSON.stringify({ v: 2, cipher: "aes-256-gcm",
+    linkId: b.linkId, nonce, aad: 3, accounts: counts.accounts,
+    externalAgents: counts.externalAgents, profile: counts.hasProfile,
+    empty: counts.empty });
+  const at = nowSec();
+  const bumpState = env.DB.prepare(
+    "UPDATE sync_state SET generation=generation+1 WHERE user_id=? AND generation=? " +
+    "AND EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=? AND blob_version=?) " +
+    `AND ${SESSION_GUARD_SQL}`)
+    .bind(user.id, generation, user.id, nextVersion,
+      ...sessionGuardBinds(user));
+  // Guard bersama tiap pernyataan tulis blob: sesi hidup +
+  // epoch kini (in-flight reset kalah), klaim alias, fingerprint.
+  const writeGuardSql =
+    ` AND ${SESSION_GUARD_SQL} AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})` +
+    fingerprintBlockSql(fpHashes.length);
+  const writeGuardBinds = [...sessionGuardBinds(user),
+    claimInbox, claimInbox, user.id,
+    ...(fpHashes.length ? [...fpHashes, user.id] : [])];
+  // Registrasi fingerprint hanya bila blob tulisan INI yang
+  // mendarat (ciphertext unik per PUT): kalah race tidak
+  // mendaftarkan/menghapus fingerprint siapa pun. PUT kosong /
+  // menyusut membersihkan fingerprint sesi yang sudah pergi,
+  // pewarisan sesudahnya tidak terblokir basi.
+  const fingerprintStmts = () => {
+    const landed = "EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=? AND ciphertext=?)";
+    const stmts = [fpHashes.length
+      ? env.DB.prepare(
+          "DELETE FROM sync_fingerprints WHERE user_id=? " +
+          `AND fingerprint NOT IN (${fpHashes.map(() => "?").join(",")}) ` +
+          `AND ${landed}`)
+          .bind(user.id, ...fpHashes, user.id, ciphertext)
+      : env.DB.prepare(
+          `DELETE FROM sync_fingerprints WHERE user_id=? AND ${landed}`)
+          .bind(user.id, user.id, ciphertext)];
+    if (fpHashes.length) {
+      stmts.push(env.DB.prepare(
+        "INSERT OR IGNORE INTO sync_fingerprints(fingerprint,user_id,updated_at) " +
+        fpHashes.map(() =>
+          `SELECT ?,?,? WHERE ${landed}`).join(" UNION ALL "))
+        .bind(...fpHashes.flatMap((h) => [h, user.id, at, user.id, ciphertext])));
     }
-    if (changesOf(res) === 1) break;
-    if (attempt === 4) throw new HttpError(409, "refund bersamaan, coba lagi");
-  }
-  if (transitioned) await audit(env, order.user_id, "premium_revoked", order.id);
-  return json({ ok: true, alreadyRefunded: !transitioned,
+    return stmts;
+  };
+  const finishBatch = async (stmts, blobIndex) => {
+    const results = await env.DB.batch(stmts);
+    if (changesOf(results?.[blobIndex]) !== 1) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      const now = await ensureSyncState(env, user.id);
+      return syncVersionConflict(now?.generation ?? generation);
+    }
+    await audit(env, user.id, "sync_put",
+      `v${nextVersion} ${payloadBytes}B` +
+      (counts.empty ? " kosong" : "") + (claimInbox ? " klaim" : ""));
+    return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
+      versionGuard: true });
+  };
+  // Recovery eksplisit: ganti blob legacy/rusak/beda-link yang
+  // macet (termasuk linkId lama hilang) hanya dengan flag
+  // recoveryReplace + re-auth segar. Sync otomatis tidak
+  // pernah mengirim flag ini, jadi save tidak terganti diam-diam.
+  const recoveryReplace = b?.recoveryReplace === true;
+  const requireRecoveryAuth = async () => {
+    if (!recoveryReplace) return false;
+    return requireRecentAuth(env, user, b?.password, googleFromBody(b));
+  };
+
+  if (existing) {
+    const cls = classifySyncMetadata(existing.metadata);
+    const existingLink = cls.kind === "v2" ? cls.linkId : null;
+    const tombstoned = existingLink && await env.DB.prepare(
+      "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+      .bind(user.id, existingLink).first();
+    const deadBlob = existing.blob_version < generation ||
+      (existing.blob_version === generation && Boolean(tombstoned));
+    if (deadBlob) {
+      // Sisa restore sesudah DELETE (beda-link termasuk): blob
+      // sudah mati, PUT link baru dengan expectedVersion =
+      // generasi kini menggantinya atomik — tidak macet
+      // permanen menunggu DELETE link lama yang tak dikenal
+      // aplikasi. Link lama yang ter-tombstone tetap ditolak.
+      if (expected.value !== generation) {
+        await audit(env, user.id, "sync_put_conflict", "generasi-tombstone");
+        return syncVersionConflict(generation);
+      }
+      const history = await env.DB.prepare(
+        "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+        .bind(user.id, b.linkId).first();
+      if (history) {
+        await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
+        return json({ error: "sesi sudah dihapus, taut ulang",

@@ -1,4 +1,4 @@
-# Model ancaman Akun & Premium Nodvane (2 Jan 2027, sync v2 + pengerasan 0.8.56)
+# Model ancaman Akun & Premium Nodvane (2 Jan 2027, sync v2 + pengerasan 0.8.57)
 
 Keputusan Limes yang dikunci: login Google+email, Premium via akun
 tanpa kode (Rp9.000/30 hari, Rp49.000 permanen), multi-akun,
@@ -57,12 +57,37 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   tulis, respons gagal seragam konflik versi, bucket klaim
   10/jam/akun, tanpa endpoint owner-check oracle. Save kosong
   pemilik tidak memblokir; legacy tak terbaca memblokir.
-  Batas jujur: payload tanpa stamp yang sudah di tangan penyerang
-  tidak bisa dibedakan server dari set baru miliknya sendiri.
+  0.8.57: klaim dicocokkan per inbox ternormalisasi (alias
+  pemilik tidak meloloskan), klaim payload kosong diabaikan
+  (bukan oracle), bucket klaim per akun+target+IP, dan
+  fingerprint hash identitas sesi (uuid/id akun + kunci
+  cookie) menolak PUT akun lain atas sesi yang masih
+  tersimpan berisi milik akun pertama walau stamp dicopot
+  dan klaim tidak dideklarasikan; fingerprint bersih saat
+  save kosong/DELETE/hapus akun sehingga pewarisan sesudah
+  unlink tetap jalan.
+  Batas jujur: payload yang pemiliknya BELUM pernah menyimpan
+  (atau sudah unlink/kosong) tetap tidak bisa dibedakan
+  server dari set baru milik penyerang — penyimpan pertama
+  menang. Elemen sesi yang identitasnya diubah penyerang
+  juga lolos fingerprint (isi sesinya sendiri yang rusak).
+  Sesi Muse yang sama sah dipakai dua akun Nodvane sekaligus
+  akan tertolak di akun kedua selama akun pertama menyimpan
+  berisi: itu model produk (akun kedua kosong/default).
 - GET/intent menilai generasi+tombstone: blob sisa restore
-  sesudah DELETE tidak disajikan (404). DELETE sync wajib CAS
-  linkId+expectedVersion: perangkat basi tidak menghapus save
-  terbaru perangkat lain.
+  sesudah DELETE tidak disajikan (404). DELETE sync blob
+  hidup terbaca wajib CAS linkId+expectedVersion; blob mati
+  tombstone beda-link, legacy, atau rusak cukup CAS generasi
+  + re-auth (recovery tidak macet karena linkId lama hilang;
+  GET 410 membawa linkId blob sendiri). PUT link baru
+  mengganti blob mati dengan expectedVersion = generasi;
+  blob legacy/rusak/beda-link diganti hanya dengan
+  recoveryReplace eksplisit + re-auth segar. Junk bersarang
+  ({a:{b:{}}}) dihitung kosong rekursif dan PUT menyusut
+  jumlah sesi wajib re-auth: token sesi curian saja tidak
+  mengosongkan/menyusutkan save. Sisa jujur: token curian
+  tetap bisa GET sesi dan PUT ganti-isi jumlah sama —
+  kompromi akun yang diterima model sync otomatis.
 - Set kosong ketat (null/profil-saja termasuk) menimpa save
   berisi wajib intent terbitan server
   (terikat link+versi+hash payload, 5 menit, sekali pakai, auth
@@ -116,13 +141,22 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   tidak BELUM terbukti; wajib uji pembayaran nyata nominal plan.
 - Refund/chargeback: FAQ resmi Lynk hanya mendokumentasikan
   payment.received + payment.expired. Pencabutan manual owner via
-  /admin/premium/revoke (ADMIN_TOKEN acak ≥32 wajib, hilang/lemah
-  = 503 fail-closed; bucket attempt atomik per IP; hanya order
+  /admin/premium/revoke (ADMIN_TOKEN acak berentropi cukup
+  wajib — panjang saja tidak cukup, pola berulang ditolak;
+  hilang/lemah/salah menjawab 401 seragam tanpa oracle
+  konfigurasi; bucket attempt atomik per IP /64; hanya order
   paid, idempoten) + audit; entitlement dihitung ulang
-  dari order paid tersisa, bukan dicabut total. Jangan janjikan
-  otomatis.
-- Login: rate limit berlapis email+IP/IP/email longgar tanpa
-  bucket global pra-autentikasi (tuas DoS pengunci semua user),
+  dari order paid tersisa, bukan dicabut total. Race refund
+  vs webhook pembayaran sah: versi entitlement dibaca
+  sebelum daftar order paid, CAS gagal lalu retry sehingga
+  pembayaran baru tidak hilang dari hitungan. Jangan
+  janjikan otomatis.
+- Login: rate limit email+IP dan per IP (IPv6 per /64, rotasi
+  privacy address tidak mengalahkan bucket) tanpa bucket
+  per-email saja dan tanpa bucket global pra-autentikasi:
+  keduanya tuas DoS pengunci korban/semua user. Sisa jujur:
+  tebakan password terdistribusi banyak IP hanya dibatasi
+  per IP + PBKDF2.
   PBKDF2 dummy untuk
   email tak dikenal (anti timing), jawaban register/reset
   seragam. Pre-hijack mati: password sah ditetapkan pemilik
@@ -137,7 +171,11 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
   (alias plus/titik Gmail sama). Kirim email async + respons
   202 queued seragam anti enumerasi timing.
   Sesi absolut 30 hari + idle 14 hari; aksi destruktif wajib
-  auth segar/password ulang. ID token Google: iat/nbf/nonce
+  auth segar/password ulang/ID token Google segar sekali
+  pakai (akun Google-only tidak macet). Tulisan destruktif
+  dan PUT/checkout terikat sesi+auth_epoch di pernyataan
+  tulisnya: request in-flight yang sesinya dicabut reset di
+  tengah jalan tidak menyelesaikan tulisannya. ID token Google: iat/nbf/nonce
   divalidasi, sekali pakai, kid asing cooldown refresh JWKS.
 - Hapus sync: baris blob dihapus dari DB hidup + riwayat tombstone,
   GET sesudahnya 404. Cadangan D1 Time Travel (free 7 hari)
@@ -155,6 +193,14 @@ tertaut, lima kunci tampilan tetap Premium, tenggang offline
 - Kuota free: 100k request/hari akun, D1 5jt baca/100k tulis
   per hari. Cukup awal 1000 pengguna (dugaan, bukan bukti);
   pantau, upgrade sebelum jebol.
+
+- Entitlement prefs: field premium di payload adalah stamp
+  server (distempel ulang saat PUT dan GET dari baris
+  entitlement; field buatan klien dibuang). Prefs kosmetik
+  Premium di profile tetap data klien: aplikasi wajib
+  menggerbang tampilannya dengan status server. Memalsukan
+  tampilan kosmetik di perangkat sendiri tidak bisa dicegah
+  server dan tidak memberi Premium server apa pun.
 
 ## Yang tidak dilindungi
 HP pengguna yang sudah dikuasai penyerang, akun Google/email

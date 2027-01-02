@@ -1,101 +1,81 @@
-    // harus kalah dari generasi, bukan menghidupkan generasi ke
-    // versinya. Baris state yang belum ada diinisialisasi dari
-    // blob hidup di atas (migrasi pertama).
-  ]);
-  return env.DB.prepare("SELECT generation,deleted_at FROM sync_state WHERE user_id=?")
-    .bind(userId).first();
-}
-function parseExpectedVersion(req, b) {
-  let raw = b?.expectedVersion;
-  const ifMatch = (req.headers.get("if-match") ?? "").trim()
-    .replace(/^W\//, "").replace(/^"|"$/g, "");
-  if (ifMatch) {
-    const n = Number(ifMatch);
-    if (raw !== undefined && Number(raw) !== n) return { error: true };
-    raw = n;
+    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
+    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
+    ...meta,
+    event: safeEventName(p.event),
+    fields: {
+      messageId: p.messageId == null ? null : typeof p.messageId,
+      refId: p.refId == null ? null : typeof p.refId,
+      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
+      blockId: p.blockId != null, orderToken: p.orderToken != null,
+      customerPay: p.customerPay == null ? null : typeof p.customerPay,
+    },
+    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
+    timestampPresent: !!timestamp,
+    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
+    shape: payloadShape(body).slice(0, 1200),
+  };
+  const reply = async (outcome, response) => {
+    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
+    return response;
+  };
+  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
+  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
+  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !givenV2))
+    return reply("test", json({ ok: true, test: true }));
+  if (!env.LYNK_MERCHANT_KEY)
+    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
+  const idOk = (v) => (typeof v === "string" || typeof v === "number") &&
+    String(v).length >= 1 && String(v).length <= 128;
+  if (!idOk(p.messageId) || !idOk(p.refId) || p.grandTotal == null)
+    return reply("missing_fields", err(400, "field webhook kurang"));
+  // Hanya v2: HMAC timestamp+newline+raw body, toleransi 5 menit.
+  // Delivery tanpa header v2 (termasuk signature v1 lama) ditolak.
+  if (!givenV2 || !timestamp ||
+      !(await verifyLynkSignatureV2(timestamp, raw, givenV2, env.LYNK_MERCHANT_KEY)))
+    return reply("bad_signature_v2", err(401, "tanda tangan tidak valid"));
+  diag.signatureVersion = "v2";
+  // Sample Test URL: payment.received bertanda TEST, signed seperti
+  // asli. Jawab 200 sesudah signature lolos, jangan fulfil.
+  if (p.messageTitle === "TEST Webhook POST")
+    return reply("test_signed", json({ ok: true, test: true }));
+  if (p.event !== "payment.received" && p.event !== "payment.expired")
+    return reply("ignored", json({ ok: true, ignored: p.event }));
+  // Event rejected BUKAN duplicate permanen: delivery ulang dengan
+  // payload/konfigurasi yang sudah benar diproses lagi. Applied /
+  // duplicate tetap duplicate, aktivasi tidak pernah dua kali
+  // (gerbang status order paid di bawah).
+  const seen = await env.DB.prepare("SELECT result FROM payment_events WHERE message_id=?")
+    .bind(String(p.messageId)).first();
+  if (seen && seen.result !== "rejected")
+    return reply("duplicate", json({ ok: true, duplicate: true }));
+  const order = typeof p.orderToken === "string" && p.orderToken.length <= 128
+    ? await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(p.orderToken).first() : null;
+  // Record tidak pernah menurunkan 'applied': duplicate/rejected
+  // konkuren sesudah aktivasi tidak merusak dedup/audit. Baris
+  // 'rejected' boleh naik (delivery ulang yang kini sah).
+  const record = (result) => env.DB.prepare(
+    "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
+    "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
+    "result=excluded.result,received_at=excluded.received_at " +
+    "WHERE payment_events.result='rejected'"
+  ).bind(String(p.messageId), order?.id ?? null, p.event, result, nowSec()).run();
+  if (!order) { await record("rejected"); return reply("rejected_order", err(422, "order tidak dikenal")); }
+  if (p.event === "payment.expired") {
+    // Hanya transisi pending->expired milik batch ini yang
+    // tercatat applied; order yang sudah paid = duplicate.
+    const res = await env.DB.prepare(
+      "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
+      .bind(order.id).run();
+    if (changesOf(res) === 1 || order.status === "expired") {
+      await record("applied");
+      return reply("expired_applied", json({ ok: true }));
+    }
+    await record("duplicate");
+    return reply("duplicate", json({ ok: true, duplicate: true }));
   }
-  if (raw === undefined || raw === null) return { value: null };
-  if (!Number.isInteger(raw) || raw < 0 || raw > 1e9) return { error: true };
-  return { value: raw };
-}
-async function decryptBlob(env, user, blob, cls) {
-  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
-  if (!key) return null;
-  const aad = cls.aad === 3
-    ? syncAad(user.id, cls.linkId, blob.blob_version,
-        syncMetaExtra(cls.counts, user.id))
-    : cls.aad === 2 ? syncAad(user.id, cls.linkId, blob.blob_version) : null;
-  return decryptSyncPayload(key, user.id, blob.ciphertext, cls.nonce, aad);
-}
-
-// Save pemilik lama yang memblokir klaim basis: hanya save
-// BERISI. Save kosong (set kosong akun kedua / profil-saja,
-// penanda empty server atau metadata aad:3 empty) tidak
-// memblokir pewarisan. Legacy tak terbaca tetap memblokir
-// (isinya tidak bisa dibuktikan kosong, fail-closed).
-const CLAIM_BLOCK_SQL =
-  "EXISTS(SELECT 1 FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
-  "WHERE u.email=? AND u.id<>? AND u.deleted_at IS NULL " +
-  "AND COALESCE(sb.empty,0)=0 AND NOT (CASE WHEN json_valid(sb.metadata) " +
-  "THEN COALESCE(json_extract(sb.metadata,'$.aad')=3 AND " +
-  "json_extract(sb.metadata,'$.empty')=1,0) ELSE 0 END))";
-async function claimBlocked(env, claimOwner, userId) {
-  if (!claimOwner) return false;
-  const row = await env.DB.prepare(`SELECT 1 AS x WHERE ${CLAIM_BLOCK_SQL}`)
-    .bind(claimOwner, userId).first();
-  return Boolean(row);
-}
-// Konflik PUT seragam: klaim gagal tidak bisa dibedakan dari
-// konflik versi biasa (oracle keberadaan save ditutup sejauh
-// respons; sisa oracle sukses/gagal dibatasi bucket klaim).
-const syncVersionConflict = (generation) =>
-  json({ error: "versi sesi berubah", blobVersion: generation }, 409);
-
-async function syncPut(req, env, user) {
-  // Rate limit SEBELUM parse body besar: banjir PUT tidak memaksa
-  // server membaca/mengurai payload ~1 MiB berulang kali.
-  if (!(await rateLimits(env, [
-    [`sync-put:${user.id}`, 60], [`sync-put-ip:${clientIp(req)}`, 1200]])))
-    return err(429, "terlalu sering");
-  const b = await bodyJson(req, SYNC_BODY_MAX_BYTES);
-  if (!validSyncLinkId(b?.linkId)) return err(400, "linkId tidak valid");
-  const payloadErr = validateSyncPayload(b?.payload, user.id, maskEmail(user.email));
-  if (payloadErr) return err(400, payloadErr);
-  const payloadBytes = new TextEncoder().encode(b.payload).length;
-  if (payloadBytes > SYNC_PAYLOAD_MAX_BYTES) return err(413, "payload terlalu besar");
-  const expected = parseExpectedVersion(req, b);
-  if (expected.error || expected.value === null)
-    return err(400, "expectedVersion wajib");
-  // Klaim pemilik basis: email penuh saja. Tersamar (mask) bukan
-  // identitas dan ditolak; klaim atas email sendiri tidak berarti.
-  let claimOwner = null;
-  if (b?.claimOwnerEmail !== undefined && b.claimOwnerEmail !== null) {
-    claimOwner = normalizeEmail(b.claimOwnerEmail);
-    if (!claimOwner || String(b.claimOwnerEmail).includes("*"))
-      return err(400, "claimOwnerEmail tidak valid");
-    if (claimOwner === user.email) claimOwner = null;
-  }
-  const intentToken = typeof b?.emptyIntentToken === "string" &&
-    b.emptyIntentToken.length >= 16 && b.emptyIntentToken.length <= 128
-    ? b.emptyIntentToken : null;
-  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
-  if (!key) return err(503, "sync belum tersedia");
-  // Server menstempel owner dari sesi; stamp klien yang cocok
-  // ditimpa nilai server yang sama, yang tidak cocok sudah
-  // ditolak validateSyncPayload di atas.
-  const parsed = JSON.parse(b.payload);
-  const counts = syncPayloadCounts(parsed);
-  parsed.ownerAccountId = user.id;
-  parsed.ownerEmailMasked = maskEmail(user.email);
-  const stampedPayload = JSON.stringify(parsed);
-  const state = await ensureSyncState(env, user.id);
-  const generation = state?.generation ?? 0;
-  const existing = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  // Klaim dinilai di SEMUA cabang (INSERT pertama maupun UPDATE
-  // save sendiri yang sudah ada): PUT kosong dulu lalu PUT basis
-  // orang lain tidak lagi mencuci klaim. Bucket klaim ketat
-  // membatasi probing oracle; guard atomik yang sama juga ada
-  // di pernyataan tulis tiap cabang untuk race save pemilik.
-  if (claimOwner) {
+  // Fail-closed: hanya order pending segar milik user aktif yang
+  // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
+  // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
+  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
+  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
+  if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }

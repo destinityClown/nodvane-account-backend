@@ -1,101 +1,102 @@
-        ? " AND EXISTS(SELECT 1 FROM sync_empty_intents WHERE token_hash=? " +
-          "AND user_id=? AND link_id=? AND expected_version=? AND payload_hash=? " +
-          "AND used_at IS NOT NULL)"
-        : ""))
-      .bind(ciphertext, metadata, nextVersion, at, counts.empty ? 1 : 0,
-        user.id, expected.value, b.linkId,
-        user.id, generation, user.id, b.linkId, user.id,
-        claimOwner, claimOwner, user.id,
-        ...(needsIntent
-          ? [intentHash, user.id, b.linkId, expected.value, payloadHash]
-          : [])));
-    stmts.push(bumpState);
-    const results = await env.DB.batch(stmts);
-    if (changesOf(results?.[needsIntent ? 1 : 0]) !== 1) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      const now = await ensureSyncState(env, user.id);
-      return json({ error: "versi sesi berubah",
-        blobVersion: now?.generation ?? generation }, 409);
-    }
-  } else {
-    if (expected.value !== generation) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
-    }
-    const history = await env.DB.prepare(
-      "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
-      .bind(user.id, b.linkId).first();
-    if (history) {
-      await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
-      return err(409, "sesi sudah dihapus, taut ulang");
-    }
-    // INSERT kondisional satu pernyataan: generasi, riwayat
-    // tombstone, ketiadaan blob, dan klaim pemilik dinilai atomik
-    // bersama tulisan — race PUT/DELETE/save pemilik tidak bisa
-    // menyelip di antara cek dan tulis.
-    const results = await env.DB.batch([
-      env.DB.prepare(
-        "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at,empty) " +
-        "SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
-        "AND NOT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=?) " +
-        "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?) " +
-        "AND EXISTS(SELECT 1 FROM users WHERE id=? AND deleted_at IS NULL) " +
-        `AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})`)
-        .bind(user.id, ciphertext, metadata, nextVersion, at,
-          counts.empty ? 1 : 0,
-          user.id, generation, user.id, user.id, b.linkId, user.id,
-          claimOwner, claimOwner, user.id),
-      bumpState,
-    ]);
-    if (changesOf(results?.[0]) !== 1) {
-      // Kalah race (termasuk klaim yang baru terblokir):
-      // respons seragam, sebab persis hanya di audit server.
-      const nowState = await ensureSyncState(env, user.id);
-      await audit(env, user.id, "sync_put_conflict",
-        claimOwner && await claimBlocked(env, claimOwner, user.id)
-          ? "klaim-pemilik-lain" : "versi-berubah");
-      return syncVersionConflict(nowState?.generation ?? generation);
-    }
+    return reply("rejected_race", err(422, "order tidak lagi pending"));
   }
-  await audit(env, user.id, "sync_put",
-    `v${nextVersion} ${payloadBytes}B` +
-    (counts.empty ? " kosong" : "") + (claimOwner ? " klaim" : ""));
-  return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
-    versionGuard: true });
+  await audit(env, order.user_id,
+    duplicateEntitlement && order.plan !== "permanent" ? "premium_duplicate_payment" : "premium_activated",
+    order.plan);
+  return reply("applied", json({ ok: true,
+    ...(duplicateEntitlement && order.plan !== "permanent" ? { duplicateEntitlement: true } : {}) }));
 }
 
-// Blob hidup = versi persis generasi kini dan link tidak ada
-// di riwayat tombstone. Blob sisa restore sesudah DELETE
-// (versi lama / link terhapus) diperlakukan tidak ada.
-async function syncBlobTombstoned(env, userId, blob, generation) {
-  if (blob.blob_version !== generation) return true;
-  const cls = classifySyncMetadata(blob.metadata);
-  if (cls.kind !== "v2") return false;
-  const row = await env.DB.prepare(
-    "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
-    .bind(userId, cls.linkId).first();
+// Sync sesi otomatis v2: multi-akun, tanpa tombol, tanpa
+// passphrase. Per akun Nodvane satu sesi Muse tertaut (linkId).
+// Server mengenkripsi payload AES-256-GCM (secret
+// SYNC_ENCRYPTION_KEY, AAD user+link+versi+metadata+owner) dan
+// hanya menyimpan ciphertext + metadata. BUKAN end-to-end:
+// operator pemegang secret + DB teknis bisa membuka isi sesi
+// (THREAT-MODEL.md). Secret hilang/invalid: 503, plaintext tidak
+// pernah disimpan sebagai gantinya.
+//
+// Generasi monotonik per user (sync_state.generation) tidak pernah
+// reset, termasuk sesudah DELETE: expectedVersion WAJIB sama
+// dengan generasi kini (0 hanya untuk user yang belum pernah
+// sync). Setiap linkId yang pernah dihapus masuk riwayat
+// (sync_link_history) dan tidak bisa hidup lagi lewat replay,
+// berapa pun link lain yang datang sesudahnya.
+//
+// Klaim basis lokal: PUT boleh membawa claimOwnerEmail (email
+// penuh pemilik basis lama, bukan tersamar) dan dinilai di semua
+// cabang (INSERT maupun UPDATE), atomik di pernyataan tulis:
+// save pemilik berisi yang dibuat di tengah tetap menang dan
+// PUT klaim ditolak 409 seragam "versi sesi berubah" (bukan
+// oracle). Save kosong pemilik tidak memblokir. Tidak ada
+// endpoint owner-check oracle.
+async function ensureSyncState(env, userId) {
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO sync_state(user_id,generation,deleted_at) VALUES(?," +
+      "COALESCE((SELECT blob_version FROM sync_blobs WHERE user_id=?),0)," +
+      "(SELECT deleted_at FROM sync_tombstones WHERE user_id=?))")
+      .bind(userId, userId, userId),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO sync_link_history(user_id,link_id,deleted_at) " +
+      "SELECT user_id,link_id,deleted_at FROM sync_tombstones " +
+      "WHERE user_id=? AND link_id IS NOT NULL").bind(userId),
+    // Generasi TIDAK direkonsiliasi naik dari blob_version: blob
+    // lama yang muncul lagi (restore parsial) sesudah DELETE
+    // harus kalah dari generasi, bukan menghidupkan generasi ke
+    // versinya. Baris state yang belum ada diinisialisasi dari
+    // blob hidup di atas (migrasi pertama).
+  ]);
+  return env.DB.prepare("SELECT generation,deleted_at FROM sync_state WHERE user_id=?")
+    .bind(userId).first();
+}
+function parseExpectedVersion(req, b) {
+  let raw = b?.expectedVersion;
+  const ifMatch = (req.headers.get("if-match") ?? "").trim()
+    .replace(/^W\//, "").replace(/^"|"$/g, "");
+  if (ifMatch) {
+    const n = Number(ifMatch);
+    if (raw !== undefined && Number(raw) !== n) return { error: true };
+    raw = n;
+  }
+  if (raw === undefined || raw === null) return { value: null };
+  if (!Number.isInteger(raw) || raw < 0 || raw > 1e9) return { error: true };
+  return { value: raw };
+}
+async function decryptBlob(env, user, blob, cls) {
+  const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
+  if (!key) return null;
+  const aad = cls.aad === 3
+    ? syncAad(user.id, cls.linkId, blob.blob_version,
+        syncMetaExtra(cls.counts, user.id))
+    : cls.aad === 2 ? syncAad(user.id, cls.linkId, blob.blob_version) : null;
+  return decryptSyncPayload(key, user.id, blob.ciphertext, cls.nonce, aad);
+}
+
+// Save pemilik lama yang memblokir klaim basis: hanya save
+// BERISI. Save kosong (set kosong akun kedua / profil-saja,
+// penanda empty server atau metadata aad:3 empty) tidak
+// memblokir pewarisan. Legacy tak terbaca tetap memblokir
+// (isinya tidak bisa dibuktikan kosong, fail-closed).
+// Pemilik dicocokkan per INBOX ternormalisasi (alias plus /
+// titik Gmail = inbox sama): mengklaim dengan alias pemilik
+// tidak meloloskan klaim. Bind: claimInbox, userId.
+const CLAIM_BLOCK_SQL =
+  "EXISTS(SELECT 1 FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
+  "WHERE COALESCE(u.email_inbox,u.email)=? AND u.id<>? " +
+  "AND u.deleted_at IS NULL " +
+  "AND COALESCE(sb.empty,0)=0 AND NOT (CASE WHEN json_valid(sb.metadata) " +
+  "THEN COALESCE(json_extract(sb.metadata,'$.aad')=3 AND " +
+  "json_extract(sb.metadata,'$.empty')=1,0) ELSE 0 END))";
+async function claimBlocked(env, claimInbox, userId) {
+  if (!claimInbox) return false;
+  const row = await env.DB.prepare(`SELECT 1 AS x WHERE ${CLAIM_BLOCK_SQL}`)
+    .bind(claimInbox, userId).first();
   return Boolean(row);
 }
-
-// Intent pengosongan terbitan server: hanya untuk menimpa save
-// berisi yang ada dengan set kosong, terikat link+versi+hash
-// payload persis, 5 menit, sekali pakai, wajib auth segar.
-async function syncEmptyIntent(req, env, user) {
-  if (!(await rateLimit(env, `sync-empty-intent:${user.id}`, 10)))
-    return err(429, "terlalu sering");
-  const b = await bodyJson(req);
-  if (!validSyncLinkId(b?.linkId) ||
-      !Number.isInteger(b?.expectedVersion) || b.expectedVersion < 0 ||
-      typeof b?.payloadHash !== "string" || !/^[0-9a-f]{64}$/.test(b.payloadHash))
-    return err(400, "intent tidak valid");
-  if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
-  const state = await ensureSyncState(env, user.id);
-  const generation = state?.generation ?? 0;
-  const blob = await env.DB.prepare(
-    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
-    .bind(user.id).first();
-  if (!blob || await syncBlobTombstoned(env, user.id, blob, generation))
-    return json({ error: "belum ada sesi tersimpan", exists: false,
-      blobVersion: generation }, 404);
-  const cls = classifySyncMetadata(blob.metadata);
-  if (cls.kind === "legacy")
+// Provenance fingerprint: identitas sesi yang masih tersimpan
+// berisi milik akun lain memblokir PUT ini walau stamp dicopot
+// dan klaim tidak dideklarasikan (laundering). Bind: hash...,
+// userId. Fingerprint basi milik akun yang save-nya sudah
+// kosong/terhapus tidak memblokir (pewarisan sesudah unlink).
+const fingerprintBlockSql = (n) => n === 0 ? "" :

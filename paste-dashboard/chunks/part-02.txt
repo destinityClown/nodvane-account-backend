@@ -94,9 +94,9 @@ const SYNC_LINK_ID_RE =
 function validSyncLinkId(v) {
   return typeof v === "string" && SYNC_LINK_ID_RE.test(v);
 }
-// Payload wajib string JSON objek (bukan array/skalar/kosong).
-// Mengembalikan pesan error, atau null bila valid. Ukuran dicek
-// terpisah sebagai 413 di handler.
-function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMasked = null) {
-  if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
-  let parsed;
+// Bermakna rekursif: junk bersarang ({a:{b:{}}}, [[]], " ",
+// 0, false) BUKAN isi. Definisi dangkal lama menghitung
+// {accounts:[{junk:{junk:{}}}]} sebagai sesi berisi, sehingga
+// PUT junk melewati gerbang intent pengosongan dan menimpa
+// save berisi tanpa re-auth. Kedalaman dibatasi: payload JSON
+// dari JSON.parse tidak siklik, cap 32 cukup untuk sesi nyata

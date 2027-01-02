@@ -23,20 +23,27 @@ dipasang owner sebagai secret Worker sebelum sync bisa dipakai
       secret owner (nama saja terverifikasi wrangler 2 Jan 2027).
       ADMIN_TOKEN TIDAK terpasang di versi live: refund manual
       belum bisa dipakai sampai owner memasangnya sebagai secret
-      acak ≥32 karakter (kode 0.8.56 menolak token lebih pendek
-      dengan 503 fail-closed). Nilai tidak lewat chat/repo.
+      acak berentropi cukup (generator acak ≥32 karakter base64/
+      hex; kode 0.8.57 menolak pola berulang/frasa manusia dan
+      menjawab 401 seragam untuk hilang/lemah/salah, jadi uji
+      konfigurasi = token benar + orderId tak dikenal menjawab
+      404, bukan 401). Nilai tidak lewat chat/repo.
 - [x] Binding live tanpa ALLOW_DEV_TOKENS dan tanpa
       LYNK_TEST_MIN_AMOUNT_IDR (nama saja, versi aktif 2 Jan 2027;
       versi lama 1 Jan sempat memuat test-min, sudah tercabut).
       Kode 0.8.55 tidak membaca kedua flag itu sama sekali.
-- [ ] Deploy 0.8.56: terapkan migrations/0001-0855.sql +
-      0002-0856.sql (aditif; worker juga ensureSchema sendiri),
+- [ ] Deploy 0.8.57: terapkan migrations/0001-0855.sql +
+      0002-0856.sql + 0003-0857.sql (aditif; worker juga
+      ensureSchema sendiri termasuk backfill email_inbox),
       paste/deploy worker, pastikan cron retensi terpasang, lalu
-      uji kontrak klien baru (expectedVersion generasi, klaim PUT
-      semua cabang, intent kosong ketat, DELETE CAS
-      linkId+expectedVersion, verify set-password, reauth
-      destruktif) di HP. Klien lama tanpa DELETE CAS akan gagal
-      400 fail-closed pada unlink, bukan bocor.
+      uji kontrak klien baru (expectedVersion generasi, klaim
+      alias+fingerprint, intent kosong ketat, PUT menyusut
+      re-auth password/Google, recoveryReplace blob macet,
+      DELETE CAS, verify set-password) di HP. Klien lama tanpa
+      DELETE CAS akan gagal 400 fail-closed pada unlink, bukan
+      bocor. Aplikasi wajib menangani 401 reauth_required pada
+      PUT menyusut dan menggerbang prefs Premium dengan stamp
+      server.
 - [ ] SYNC_ENCRYPTION_KEY (base64 32 byte) terpasang sebagai
       secret Worker oleh owner + cadangan secret disimpan owner
       di luar repo. Secret hilang/berganti = sesi tersimpan

@@ -1,27 +1,108 @@
-          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
-          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
-            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
-        ]);
-        await audit(env, user.id, "account_deleted");
-        return json({ ok: true });
-      }
-      return err(404, "tidak dikenal");
-    } catch (e) {
-      if (e instanceof HttpError) return err(e.status, e.code);
-      return err(500, "kesalahan server");
-    }
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req);
+  if (!validSyncLinkId(b?.linkId) ||
+      !Number.isInteger(b?.expectedVersion) || b.expectedVersion < 0 ||
+      typeof b?.payloadHash !== "string" || !/^[0-9a-f]{64}$/.test(b.payloadHash))
+    return err(400, "intent tidak valid");
+  if (!(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) return reauthErr();
+  const state = await ensureSyncState(env, user.id);
+  const generation = state?.generation ?? 0;
+  const blob = await env.DB.prepare(
+    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  if (!blob || await syncBlobTombstoned(env, user.id, blob, generation)) {
+    const deadCls = blob ? classifySyncMetadata(blob.metadata) : null;
+    return json({ error: "belum ada sesi tersimpan", exists: false,
+      blobVersion: generation,
+      linkId: deadCls?.kind === "v2" ? deadCls.linkId : null }, 404);
+  }
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind === "legacy") {
+    let legacyLink = null;
+    try {
+      const meta = JSON.parse(blob.metadata);
+      if (validSyncLinkId(meta?.linkId)) legacyLink = meta.linkId;
+    } catch {}
+    return json({ error: "sesi lama, taut ulang",
+      blobVersion: generation, linkId: legacyLink }, 409);
+  }
+  if (cls.linkId !== b.linkId || blob.blob_version !== b.expectedVersion)
+    return syncVersionConflict(generation);
+  let counts;
+  try {
+    counts = syncPayloadCounts(JSON.parse(await decryptBlob(env, user, blob, cls)));
+  } catch {
+    return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
+      blobVersion: generation, linkId: cls.linkId }, 410);
+  }
+  if (counts.empty)
+    return json({ error: "sesi sudah kosong",
+      blobVersion: generation, linkId: cls.linkId }, 409);
+  const token = randomToken(32);
+  const expiresAt = nowSec() + EMPTY_INTENT_TTL_SEC;
+  const inserted = await env.DB.prepare(
+    "INSERT INTO sync_empty_intents(token_hash,user_id,link_id,expected_version,payload_hash,expires_at) " +
+    `SELECT ?,?,?,?,?,? WHERE ${SESSION_GUARD_SQL}`)
+    .bind(await sha256Hex(token), user.id, b.linkId, b.expectedVersion,
+      b.payloadHash, expiresAt, ...sessionGuardBinds(user)).run();
+  if (changesOf(inserted) !== 1) return err(401, "belum masuk");
+  await audit(env, user.id, "sync_empty_intent", `v${b.expectedVersion}`);
+  return json({ intentToken: token, expiresAt });
 }
 
-export default {
-  async fetch(req, env, ctx) {
-    maybeCleanup(env, ctx);
-    try { return withCors(req, await handle(req, env, ctx)); }
-    catch (e) {
-      if (e instanceof HttpError) return withCors(req, err(e.status, e.code));
-      return withCors(req, err(500, "kesalahan server"));
+async function syncGet(env, user) {
+  if (!(await rateLimit(env, `sync-get:${user.id}`, 60))) return err(429, "terlalu sering");
+  const state = await ensureSyncState(env, user.id);
+  const generation = state?.generation ?? 0;
+  const blob = await env.DB.prepare("SELECT * FROM sync_blobs WHERE user_id=?")
+    .bind(user.id).first();
+  // Generasi + tombstone dinilai di jalur baca juga: blob lama
+  // yang muncul lagi sesudah unlink tidak disajikan.
+  if (!blob || await syncBlobTombstoned(env, user.id, blob, generation)) {
+    const deadCls = blob ? classifySyncMetadata(blob.metadata) : null;
+    return json({ error: "belum ada sesi tersimpan", exists: false,
+      deletedAt: state?.deleted_at ?? null,
+      blobVersion: generation,
+      linkId: deadCls?.kind === "v2" ? deadCls.linkId : null }, 404);
+  }
+  const cls = classifySyncMetadata(blob.metadata);
+  if (cls.kind === "legacy") {
+    // linkId blob sendiri disertakan bila ada: recovery DELETE/
+    // PUT recoveryReplace tidak macet karena UUID lama hilang.
+    let legacyLinkId = null;
+    try {
+      const meta = JSON.parse(blob.metadata);
+      if (validSyncLinkId(meta?.linkId)) legacyLinkId = meta.linkId;
+    } catch {}
+    return json({ error: "sesi lama tidak terbaca, taut ulang",
+      blobVersion: generation, linkId: legacyLinkId }, 410);
+  }
+  if (!parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY))
+    return err(503, "sync belum tersedia");
+  let payload;
+  try {
+    payload = await decryptBlob(env, user, blob, cls);
+  } catch {
+    // Secret berganti/rusak atau ciphertext/metadata diubah: sesi
+    // tersimpan tidak terbaca, user taut ulang. Bukan 500.
+    return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
+      blobVersion: generation, linkId: cls.linkId }, 410);
+  }
+  // Stamp entitlement/owner disegarkan saat GET: refund/
+  // aktivasi sesudah PUT terakhir tidak meninggalkan stamp
+  // Premium basi di payload yang dikembalikan.
+  try {
+    const parsed = stripClientEntitlement(JSON.parse(payload));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      parsed.ownerAccountId = user.id;
+      parsed.ownerEmailMasked = maskEmail(user.email);
+      parsed.premium = premiumStatus(await entitlement(env, user.id));
+      payload = JSON.stringify(parsed);
     }
-  },
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(ensureSchema(env).then(() => retentionCleanup(env)));
-  },
-};
+  } catch {}
+  return json({ exists: true, payload, linkId: cls.linkId,
+    blobVersion: blob.blob_version, updatedAt: blob.updated_at });
+}
+
+async function syncDelete(req, env, user) {
+  if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))

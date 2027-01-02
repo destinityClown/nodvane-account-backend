@@ -1,3 +1,13 @@
+  const externalAgents = Array.isArray(parsed?.externalAgents)
+    ? parsed.externalAgents.filter(meaningfulElement).length : 0;
+  return { accounts, externalAgents, hasProfile,
+    empty: accounts === 0 && externalAgents === 0 && cookies === 0 &&
+      !unknown };
+}
+// Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
+// 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
+// tidak pernah menyimpan plaintext sebagai gantinya.
+function parseSyncEncryptionKey(value) {
   if (typeof value !== "string") return null;
   const t = value.trim();
   if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(t) || t.length % 4 === 1) return null;
@@ -92,12 +102,3 @@ function validateGoogleClaims(header, payload, clientId, at = nowSec(), nonce = 
   if (!plain(header) || !plain(payload)) return false;
   if (header.alg !== "RS256" || typeof header.kid !== "string" ||
       !header.kid || header.kid.length > 128) return false;
-  if (header.typ !== undefined && header.typ !== "JWT") return false;
-  if (payload.aud !== clientId) return false;
-  if (!["accounts.google.com", "https://accounts.google.com"].includes(payload.iss))
-    return false;
-  if (!Number.isFinite(payload.exp) || payload.exp <= at) return false;
-  if (!Number.isFinite(payload.iat) || payload.iat > at + 300 ||
-      payload.iat < at - 3600) return false;
-  if (payload.nbf !== undefined &&
-      (!Number.isFinite(payload.nbf) || payload.nbf > at + 300)) return false;

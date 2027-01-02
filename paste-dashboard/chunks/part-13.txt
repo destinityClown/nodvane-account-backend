@@ -1,79 +1,108 @@
-  if (p.event !== "payment.received" && p.event !== "payment.expired")
-    return reply("ignored", json({ ok: true, ignored: p.event }));
-  // Event rejected BUKAN duplicate permanen: delivery ulang dengan
-  // payload/konfigurasi yang sudah benar diproses lagi. Applied /
-  // duplicate tetap duplicate, aktivasi tidak pernah dua kali
-  // (gerbang status order paid di bawah).
-  const seen = await env.DB.prepare("SELECT result FROM payment_events WHERE message_id=?")
-    .bind(String(p.messageId)).first();
-  if (seen && seen.result !== "rejected")
-    return reply("duplicate", json({ ok: true, duplicate: true }));
-  const order = typeof p.orderToken === "string" && p.orderToken.length <= 128
-    ? await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(p.orderToken).first() : null;
-  // Record tidak pernah menurunkan 'applied': duplicate/rejected
-  // konkuren sesudah aktivasi tidak merusak dedup/audit. Baris
-  // 'rejected' boleh naik (delivery ulang yang kini sah).
-  const record = (result) => env.DB.prepare(
-    "INSERT INTO payment_events(message_id,order_id,event,result,received_at) VALUES(?,?,?,?,?) " +
-    "ON CONFLICT(message_id) DO UPDATE SET order_id=excluded.order_id,event=excluded.event," +
-    "result=excluded.result,received_at=excluded.received_at " +
-    "WHERE payment_events.result='rejected'"
-  ).bind(String(p.messageId), order?.id ?? null, p.event, result, nowSec()).run();
-  if (!order) { await record("rejected"); return reply("rejected_order", err(422, "order tidak dikenal")); }
-  if (p.event === "payment.expired") {
-    // Hanya transisi pending->expired milik batch ini yang
-    // tercatat applied; order yang sudah paid = duplicate.
-    const res = await env.DB.prepare(
-      "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-      .bind(order.id).run();
-    if (changesOf(res) === 1 || order.status === "expired") {
-      await record("applied");
-      return reply("expired_applied", json({ ok: true }));
+  } catch { return fail(401, "token ditolak"); }
+  return { ok: true, payload };
+}
+async function googleLogin(req, env) {
+  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
+  const ip = clientIp(req);
+  if (!(await rateLimits(env, [[`google-ip:${ip}`, 120]])))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req);
+  const verified = await verifyGoogleIdToken(env, b?.idToken, b?.nonce ?? null);
+  if (!verified.ok) return err(verified.status, verified.code);
+  const payload = verified.payload;
+  const email = normalizeEmail(payload.email);
+  const findIdent = () => env.DB.prepare(
+    "SELECT user_id FROM identities WHERE provider='google' AND subject=?")
+    .bind(payload.sub).first();
+  let ident = await findIdent();
+  let user;
+  if (ident) {
+    user = await env.DB.prepare("SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
+      .bind(ident.user_id).first();
+    if (!user) return err(401, "akun tidak aktif");
+  } else {
+    user = await env.DB.prepare("SELECT * FROM users WHERE email=? AND deleted_at IS NULL")
+      .bind(email).first();
+    if (user && !user.email_verified_at) {
+      // Google membuktikan kepemilikan mailbox: akun belum
+      // terverifikasi (mungkin pre-hijack) diverifikasi, password
+      // awal yang belum terbukti pemiliknya dihapus, sesi lama
+      // dicabut + epoch naik, lalu ditaut.
+      const claimed = await env.DB.prepare(
+        "UPDATE users SET email_verified_at=?,password_hash=NULL," +
+        "auth_epoch=COALESCE(auth_epoch,0)+1 WHERE id=? RETURNING auth_epoch")
+        .bind(nowSec(), user.id).first();
+      await env.DB.prepare(
+        "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+        .bind(nowSec(), user.id).run();
+      user.email_verified_at = nowSec();
+      user.password_hash = null;
+      user.auth_epoch = claimed?.auth_epoch ?? (user.auth_epoch ?? 0) + 1;
     }
-    await record("duplicate");
-    return reply("duplicate", json({ ok: true, duplicate: true }));
+    if (!user) {
+      user = { id: randomId(), email, email_verified_at: nowSec() };
+      try {
+        await env.DB.prepare(
+          "INSERT INTO users(id,email,email_verified_at,created_at,email_inbox) VALUES(?,?,?,?,?)"
+        ).bind(user.id, email, nowSec(), nowSec(),
+          normalizeEmailForRateLimit(email) ?? email).run();
+      } catch {
+        // Race buat akun email sama: pakai baris pemenang.
+        user = await env.DB.prepare(
+          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+        if (!user) throw new HttpError(500, "kesalahan server");
+        if (!user.email_verified_at) {
+          const claimed = await env.DB.prepare(
+            "UPDATE users SET email_verified_at=?,password_hash=NULL," +
+            "auth_epoch=COALESCE(auth_epoch,0)+1 WHERE id=? RETURNING auth_epoch")
+            .bind(nowSec(), user.id).first();
+          await env.DB.prepare(
+            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
+            .bind(nowSec(), user.id).run();
+          user.email_verified_at = nowSec();
+          user.password_hash = null;
+          user.auth_epoch = claimed?.auth_epoch ?? (user.auth_epoch ?? 0) + 1;
+        }
+      }
+    }
+    try {
+      await env.DB.prepare(
+        "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
+      ).bind(payload.sub, user.id, nowSec()).run();
+    } catch {
+      // Race taut identity: subjek sudah tertaut; login sebagai
+      // pemilik tautan itu (identity adalah kunci, bukan email).
+      ident = await findIdent();
+      if (!ident) throw new HttpError(500, "kesalahan server");
+      if (ident.user_id !== user.id) {
+        user = await env.DB.prepare(
+          "SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
+          .bind(ident.user_id).first();
+        if (!user) return err(401, "akun tidak aktif");
+      }
+    }
   }
-  // Fail-closed: hanya order pending segar milik user aktif yang
-  // bisa diaktifkan. Paid = duplicate, refunded/expired/status tak
-  // dikenal/user terhapus = ditolak, tidak menghidupkan apa pun.
-  if (order.status === "paid") { await record("duplicate"); return reply("duplicate", json({ ok: true, duplicate: true })); }
-  if (order.status === "refunded") { await record("rejected"); return reply("rejected_refunded", err(422, "order sudah refund")); }
-  if (order.status === "expired") { await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa")); }
-  if (order.status !== "pending") { await record("rejected"); return reply("rejected_status", err(422, "status order tidak dikenal")); }
-  if (nowSec() - order.created_at > ORDER_PENDING_TTL_SEC) {
-    await env.DB.prepare("UPDATE orders SET status='expired' WHERE id=? AND status='pending'").bind(order.id).run();
-    await record("rejected"); return reply("rejected_expired", err(422, "order kedaluwarsa"));
-  }
-  const owner = await env.DB.prepare(
-    "SELECT id FROM users WHERE id=? AND deleted_at IS NULL").bind(order.user_id).first();
-  if (!owner) { await record("rejected"); return reply("rejected_user_deleted", err(422, "akun tidak aktif")); }
-  // Jumlah wajib customerPay rupiah utuh persis >= harga snapshot
-  // (payload nyata: customerPay = yang dibayar pelanggan,
-  // grandTotal bisa terpotong fee). Tanpa customerPay ditolak;
-  // tidak ada gerbang nominal tes di kode. Block wajib cocok
-  // konfigurasi plan pada field block resmi item bertoken.
-  const amount = Number(p.customerPay);
-  if (!Number.isInteger(amount) || amount < order.price_idr) {
-    await record("rejected");
-    return reply("rejected_amount", err(422, "jumlah tidak cocok"));
-  }
-  const expectedBlock = planConfig(env, order.plan).block;
-  const blockCandidates = Array.isArray(p.blockIds) ? p.blockIds : [];
-  if (!expectedBlock || !blockCandidates.includes(expectedBlock)) {
-    await record("rejected");
-    return reply("rejected_block", err(422, "produk tidak cocok"));
-  }
-  const paidAt = nowSec();
-  const duplicateEntitlement = (await entitlement(env, order.user_id))?.plan === "permanent";
-  // Token transisi acak per request: entitlement hanya lahir
-  // bila batch INI yang memenangkan pending->paid (tokennya yang
-  // tertulis di order). Duplicate konkuren yang UPDATE-nya 0
-  // baris tidak lolos guard walau order sudah paid+ref sama,
-  // jadi satu pembayaran tidak menumpuk berkali-kali.
-  const fulfilToken = randomToken(24);
-  const results = await env.DB.batch([
-    env.DB.prepare(
-      "UPDATE orders SET status='paid',lynk_ref_id=?,paid_at=?,fulfil_token=? " +
-      "WHERE id=? AND status='pending' AND EXISTS(SELECT 1 FROM users " +
-      "WHERE id=orders.user_id AND deleted_at IS NULL)")
-      .bind(String(p.refId), paidAt, fulfilToken, order.id),
+  const token = await createSession(env, user.id, user.auth_epoch ?? 0);
+  if (!token) return err(401, "token ditolak");
+  await audit(env, user.id, "login_google");
+  return json({ token, ...(await mePayload(env, user, await entitlement(env, user.id))) });
+}
+
+async function checkout(req, env, user) {
+  const b = await bodyJson(req);
+  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
+  if (!plan) return err(400, "plan tidak dikenal");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const base = planConfig(env, plan.id).url;
+  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
+  // memblokir plan yang sudah siap. planConfig sudah mewajibkan
+  // host Lynk resmi.
+  if (!planConfig(env, plan.id).ready || !base)
+    return err(501, "pembayaran belum dikonfigurasi");
+  const checkoutUrl = (orderId) => {
+    const url = new URL(base);
+    url.searchParams.set("utm_source", "nodvane");
+    url.searchParams.set("utm_content", orderId);
+    return url.toString();
+  };
+  const currentEnt = await entitlement(env, user.id);

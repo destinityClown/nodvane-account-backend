@@ -1,0 +1,98 @@
+  // persis hanya di audit server. Bucket attempt dinilai
+  // SEBELUM cek konfigurasi supaya probing konfigurasi ikut
+  // terhitung. Token kuat acak membuat bucket fail global
+  // tidak perlu (bucket global = tuas DoS mengunci owner).
+  const ip = clientIp(req);
+  if (!(await rateLimit(env, `admin-attempt:${ip}`, 60)))
+    return err(429, "terlalu sering");
+  const adminToken = typeof env.ADMIN_TOKEN === "string"
+    ? env.ADMIN_TOKEN.trim() : "";
+  const givenHash = await sha256Hex(req.headers.get("x-admin-token") ?? "");
+  const expectedHash = await sha256Hex(adminToken);
+  const tokenOk = adminTokenStrong(adminToken) &&
+    timingSafeEqual(givenHash, expectedHash);
+  if (!tokenOk) {
+    await audit(env, null, "admin_reject",
+      adminTokenStrong(adminToken) ? "token-salah" : "token-lemah-atau-hilang")
+      .catch(() => {});
+    return err(401, "ditolak");
+  }
+  if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
+  const b = await bodyJson(req);
+  if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
+    return err(400, "orderId wajib");
+  const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
+  if (!order) return err(404, "order tidak dikenal");
+  // Uang masuk tanpa fulfilment (expired dibayar telat) yang sudah
+  // di-refund manual di Lynk: tandai refunded, entitlement utuh.
+  if (order.status === "expired" ||
+      (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
+    const marked = await env.DB.prepare(
+      "UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
+      .bind(order.id).run();
+    if (changesOf(marked) === 1) {
+      await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
+      return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
+    }
+    // Kalah race webhook: order kini paid, refund wajib lewat
+    // jalur entitlement di bawah, bukan dilaporkan noEntitlement.
+    const nowOrder = await env.DB.prepare(
+      "SELECT * FROM orders WHERE id=?").bind(order.id).first();
+    if (!nowOrder || nowOrder.status !== "paid")
+      return json({ ok: true, alreadyRefunded: true, noEntitlement: true });
+    order.status = "paid";
+  }
+  if (order.status !== "paid" && order.status !== "refunded")
+    return err(409, "order belum paid");
+  let transitioned = false;
+  if (order.status === "paid") {
+    const res = await env.DB.prepare(
+      "UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
+      .bind(order.id).run();
+    transitioned = changesOf(res) === 1;
+  }
+  const reason = String(b?.reason ?? "refund").slice(0, 100);
+  let next = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    // Urutan baca menentukan race refund vs webhook sah:
+    // versi entitlement dibaca DULU, daftar order paid sesudah.
+    // Webhook yang mendarat sesudah daftar dibaca menaikkan
+    // version, jadi CAS di bawah gagal dan loop mengulang
+    // dengan order baru ikut terhitung. Urutan lama (order
+    // dulu, versi kemudian) membiarkan CAS sukses menulis
+    // entitlement basi tanpa pembayaran sah yang baru masuk.
+    const current = await entitlement(env, order.user_id);
+    const paidOrders = await env.DB.prepare(
+      "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
+      "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
+    next = recomputeEntitlement(paidOrders.results ?? paidOrders);
+    const at = nowSec();
+    let res;
+    if (!current) {
+      try {
+        res = await env.DB.prepare(
+          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at,version) " +
+          "VALUES(?,?,?,?,?,?,1)")
+          .bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
+            next ? null : at, next ? null : reason, at).run();
+      } catch { continue; } // race insert: ulangi sebagai CAS update
+    } else {
+      res = await env.DB.prepare(
+        "UPDATE entitlements SET plan=?,premium_until=?,revoked_at=?,revoke_reason=?," +
+        "updated_at=?,version=version+1 WHERE user_id=? AND version=?")
+        .bind(next?.plan ?? order.plan, next?.premium_until ?? null,
+          next ? null : at, next ? null : reason, at,
+          order.user_id, current.version ?? 0).run();
+    }
+    if (changesOf(res) === 1) break;
+    if (attempt === 4) throw new HttpError(409, "refund bersamaan, coba lagi");
+  }
+  if (transitioned) await audit(env, order.user_id, "premium_revoked", order.id);
+  return json({ ok: true, alreadyRefunded: !transitioned,
+    ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
+}
+
+// Retensi: data operasional kedaluwarsa dibersihkan berkala
+// (cron harian + oportunistik maks sekali sehari global).
+// Riwayat tombstone dan order keuangan tidak dihapus.
+async function retentionCleanup(env) {

@@ -1,104 +1,100 @@
-      user.email_verified_at = nowSec();
-      user.password_hash = null;
-      user.auth_epoch = claimed?.auth_epoch ?? (user.auth_epoch ?? 0) + 1;
-    }
-    if (!user) {
-      user = { id: randomId(), email, email_verified_at: nowSec() };
-      try {
-        await env.DB.prepare(
-          "INSERT INTO users(id,email,email_verified_at,created_at) VALUES(?,?,?,?)"
-        ).bind(user.id, email, nowSec(), nowSec()).run();
-      } catch {
-        // Race buat akun email sama: pakai baris pemenang.
-        user = await env.DB.prepare(
-          "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
-        if (!user) throw new HttpError(500, "kesalahan server");
-        if (!user.email_verified_at) {
-          const claimed = await env.DB.prepare(
-            "UPDATE users SET email_verified_at=?,password_hash=NULL," +
-            "auth_epoch=COALESCE(auth_epoch,0)+1 WHERE id=? RETURNING auth_epoch")
-            .bind(nowSec(), user.id).first();
-          await env.DB.prepare(
-            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL")
-            .bind(nowSec(), user.id).run();
-          user.email_verified_at = nowSec();
-          user.password_hash = null;
-          user.auth_epoch = claimed?.auth_epoch ?? (user.auth_epoch ?? 0) + 1;
-        }
-      }
-    }
-    try {
-      await env.DB.prepare(
-        "INSERT INTO identities(provider,subject,user_id,created_at) VALUES('google',?,?,?)"
-      ).bind(payload.sub, user.id, nowSec()).run();
-    } catch {
-      // Race taut identity: subjek sudah tertaut; login sebagai
-      // pemilik tautan itu (identity adalah kunci, bukan email).
-      ident = await findIdent();
-      if (!ident) throw new HttpError(500, "kesalahan server");
-      if (ident.user_id !== user.id) {
-        user = await env.DB.prepare(
-          "SELECT * FROM users WHERE id=? AND deleted_at IS NULL")
-          .bind(ident.user_id).first();
-        if (!user) return err(401, "akun tidak aktif");
-      }
-    }
+async function issueEmailToken(env, user, purpose, ctx = null) {
+  const at = nowSec();
+  const token = randomToken(24);
+  const tokenHash = await sha256Hex(token);
+  // Klaim slot cooldown atomik satu pernyataan: INSERT hanya
+  // bila tidak ada token segar yang masih hidup. Burst konkuren
+  // tidak bisa sama-sama lolos cek-lalu-tulis lalu saling
+  // membatalkan kode di mailbox pemilik; hanya satu yang menang,
+  // sisanya throttled tanpa menyentuh token pemenang.
+  const claimed = await env.DB.prepare(
+    "INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at,created_at) " +
+    "SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM email_tokens " +
+    "WHERE user_id=? AND purpose=? AND used_at IS NULL AND expires_at>? " +
+    "AND COALESCE(created_at,0)>?)"
+  ).bind(tokenHash, user.id, purpose, at + EMAIL_TOKEN_TTL_SEC, at,
+    user.id, purpose, at, at - EMAIL_TOKEN_REISSUE_COOLDOWN_SEC).run();
+  if (changesOf(claimed) !== 1) return { throttled: true };
+  // Gabungan register+reset: maks 5 email token per inbox per
+  // jam; alias plus/titik Gmail dihitung inbox yang sama.
+  const inbox = normalizeEmailForRateLimit(user.email) ?? user.email;
+  if (!(await rateLimit(env, `email-send:${inbox}`, 5))) {
+    // Token ini belum terkirim ke siapa pun: batalkan klaimnya
+    // supaya cooldown tidak mengunci penerbitan berikutnya.
+    await env.DB.prepare(
+      "UPDATE email_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL")
+      .bind(at, tokenHash).run();
+    return { throttled: true };
   }
-  const token = await createSession(env, user.id, user.auth_epoch ?? 0);
-  if (!token) return err(401, "token ditolak");
-  await audit(env, user.id, "login_google");
-  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+  // Token lama (lewat cooldown) baru dibatalkan sesudah klaim
+  // pemenang pasti; token pemenang sendiri tidak disentuh.
+  await env.DB.prepare(
+    "UPDATE email_tokens SET used_at=? WHERE user_id=? AND purpose=? " +
+    "AND used_at IS NULL AND token_hash<>?")
+    .bind(at, user.id, purpose, tokenHash).run();
+  // Kirim async bila ctx tersedia: waktu respons register/reset
+  // tidak membocorkan ada/tidaknya akun lewat latensi penyedia
+  // email. Tanpa ctx (tes lokal) kirim ditunggu seperti biasa.
+  if (ctx?.waitUntil) {
+    ctx.waitUntil(sendEmailToken(env, user.email, purpose, token)
+      .catch(() => {}));
+    return { queued: true };
+  }
+  return sendEmailToken(env, user.email, purpose, token);
+}
+// Konsumsi token atomik satu pernyataan: dua request bersamaan
+// dengan token sama, hanya satu yang menang.
+async function consumeEmailToken(env, token, purpose) {
+  if (typeof token !== "string" || token.length < 16 || token.length > 128) return null;
+  const at = nowSec();
+  const row = await env.DB.prepare(
+    "UPDATE email_tokens SET used_at=? WHERE token_hash=? AND purpose=? " +
+    "AND used_at IS NULL AND expires_at>? RETURNING user_id"
+  ).bind(at, await sha256Hex(token), purpose, at).first();
+  return row?.user_id ?? null;
 }
 
-async function checkout(req, env, user) {
+async function register(req, env, ctx = null) {
   const b = await bodyJson(req);
-  const plan = Object.hasOwn(PLANS, b?.plan) ? PLANS[b.plan] : null;
-  if (!plan) return err(400, "plan tidak dikenal");
-  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
-  const base = planConfig(env, plan.id).url;
-  // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
-  // memblokir plan yang sudah siap. planConfig sudah mewajibkan
-  // host Lynk resmi.
-  if (!planCheckoutReady(env, plan.id) || !base)
-    return err(501, "pembayaran belum dikonfigurasi");
-  const checkoutUrl = (orderId) => {
-    const url = new URL(base);
-    url.searchParams.set("utm_source", "nodvane");
-    url.searchParams.set("utm_content", orderId);
-    return url.toString();
-  };
-  const currentEnt = await entitlement(env, user.id);
-  // Permanen aktif: checkout plan apa pun dobel bayar, blokir.
-  if (currentEnt?.plan === "permanent" && !currentEnt.revoked_at)
-    return err(409, "Premium permanen sudah aktif");
-  // Satu link payable per user: pending plan LAIN ditutup supaya
-  // link lama tidak bisa dibayar sesudah plan ini aktif (dobel
-  // bayar tanpa tambahan entitlement).
-  await env.DB.prepare(
-    "UPDATE orders SET status='expired' WHERE user_id=? AND plan<>? AND status='pending'")
-    .bind(user.id, plan.id).run();
-  // Order pending segar plan ini dipakai ulang, bukan order kedua
-  // yang bisa ikut terbayar (dobel bayar). Pending kedaluwarsa /
-  // harga snapshot beda ditutup, order baru dibuat.
-  const pending = await env.DB.prepare(
-    "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
-    "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
-  if (pending && nowSec() - pending.created_at <= ORDER_PENDING_TTL_SEC &&
-      pending.price_idr === plan.priceIdr) {
-    return json({ orderId: pending.id, plan: plan.id, priceIdr: pending.price_idr,
-      checkoutUrl: checkoutUrl(pending.id), reused: true });
+  const email = normalizeEmail(b?.email);
+  if (!email || !validNewPassword(b?.password))
+    return err(400, "email/password tidak valid");
+  const ip = clientIp(req);
+  // Tanpa bucket global: kuota global yang dihitung sebelum
+  // autentikasi adalah tuas DoS untuk mengunci semua user.
+  // Batas spesifik inbox+IP dan per-IP tetap berlaku.
+  const inbox = normalizeEmailForRateLimit(email) ?? email;
+  if (!(await rateLimits(env, [
+    [`register:${inbox}:${ip}`, 5], [`register-ip:${ip}`, 60]])))
+    return err(429, "terlalu sering");
+  // Jangan membuat akun yang tidak akan pernah bisa diverifikasi.
+  if (!authConfig(env).email) return err(501, "email belum dikonfigurasi");
+  // Hash selalu dihitung (baru maupun sudah terdaftar) supaya
+  // waktu respons tidak membedakan keberadaan akun. Password
+  // register hanya sementara: verifikasi mailbox yang menetapkan
+  // password sah (lihat verify-email), jadi pre-hijack mati.
+  const passwordHash = await hashPassword(b.password);
+  const findExisting = () => env.DB.prepare(
+    "SELECT id,email,email_verified_at FROM users WHERE email=? AND deleted_at IS NULL")
+    .bind(email).first();
+  let existing = await findExisting();
+  if (!existing) {
+    const user = { id: randomId(), email };
+    try {
+      await env.DB.prepare(
+        "INSERT INTO users(id,email,password_hash,created_at,email_inbox) VALUES(?,?,?,?,?)"
+      ).bind(user.id, email, passwordHash, nowSec(), inbox).run();
+      await issueEmailToken(env, user, "verify", ctx);
+      await audit(env, user.id, "register");
+      // Selalu "queued" yang sama di semua jalur 202: status
+      // kirim nyata tidak membedakan akun baru/lama/terverifikasi.
+      return json({ ok: true, emailDelivery: "queued" }, 202);
+    } catch {
+      // Race register bersamaan: yang kalah memperlakukan baris
+      // pemenang seperti akun yang sudah ada, bukan 500.
+      existing = await findExisting();
+      if (!existing) throw new HttpError(500, "kesalahan server");
+    }
   }
-  if (pending) await env.DB.prepare(
-    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-    .bind(pending.id).run();
-  if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
-  const orderId = randomToken(18);
-  try {
-    await env.DB.prepare(
-      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
-    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
-  } catch {
-    // Race dua checkout bersamaan: unique pending menang satu,
-    // yang kalah memakai order pemenang, bukan order kedua.
-    const winner = await env.DB.prepare(
-      "SELECT * FROM orders WHERE user_id=? AND plan=? AND status='pending' " +
+  if (!existing.email_verified_at) {
+    // Password TIDAK ditimpa; hanya kode verifikasi ke mailbox.

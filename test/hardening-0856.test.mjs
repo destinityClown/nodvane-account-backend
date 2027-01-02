@@ -139,9 +139,12 @@ test("0856 klaim semua cabang + mask-only + oracle seragam + save kosong", async
     "SELECT empty FROM sync_blobs WHERE user_id=?").get(c.me.accountId)
     .empty, 1);
   const d = await makeUser(env, "klaim-d@example.com");
+  // Basis D sesi sendiri (bukan basis owner): sesi identik
+  // milik owner tertangkap fingerprint walau klaim ke C lolos.
   r = await call(env, "PUT", "/sync/session",
-    { linkId: link(204), payload: basis, expectedVersion: 0,
-      claimOwnerEmail: "klaim-c@example.com" }, d.auth);
+    { linkId: link(204),
+      payload: JSON.stringify({ accounts: ["basis-d-sendiri"] }),
+      expectedVersion: 0, claimOwnerEmail: "klaim-c@example.com" }, d.auth);
   assert.equal(r.status, 200);
   // Legacy tak terbaca pemilik tetap memblokir (fail-closed:
   // isinya tidak bisa dibuktikan kosong).
@@ -338,16 +341,18 @@ test("0856 bucket global penuh tidak mengunci login/register/webhook", async () 
   assert.equal(r.status, 200);
 });
 
-test("0856 ADMIN_TOKEN fail-closed: hilang/lemah 503, kuat jalan", async () => {
+test("0856 ADMIN_TOKEN fail-closed: hilang/lemah 401 seragam, kuat jalan", async () => {
   const env = makeEnv();
   env.ADMIN_TOKEN = "pendek";
+  // 0.8.57: hilang/lemah menjawab 401 yang sama dengan token
+  // salah (oracle konfigurasi tertutup), tetap fail-closed.
   let r = await call(env, "POST", "/admin/premium/revoke",
     { orderId: "x" }, { "x-admin-token": "pendek" });
-  assert.equal(r.status, 503);
+  assert.equal(r.status, 401);
   delete env.ADMIN_TOKEN;
   r = await call(env, "POST", "/admin/premium/revoke",
     { orderId: "x" }, ADMIN);
-  assert.equal(r.status, 503);
+  assert.equal(r.status, 401);
   env.ADMIN_TOKEN = "test-admin-token-0123456789abcdef";
   r = await call(env, "POST", "/admin/premium/revoke",
     { orderId: "x" }, { "x-admin-token": "salah" });

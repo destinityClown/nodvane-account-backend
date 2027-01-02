@@ -21,6 +21,19 @@
 // fail-closed; token email klaim atomik + alias bucket; kirim
 // email async anti enumerasi timing; DELETE sync CAS wajib;
 // save kosong pemilik tidak memblokir klaim.
+// 0.8.57 (serang ulang 0.8.56, lane backend): race refund vs
+// webhook (baca versi dulu); klaim alias inbox + fingerprint
+// provenance sesi (strip stamp/tanpa klaim tetap tertangkap
+// bila pemilik sudah menyimpan); meaningful rekursif (junk
+// bersarang = kosong); PUT menyusut/recovery wajib re-auth
+// (password atau Google segar, akun Google-only tidak macet);
+// tombstone/blob mati beda-link bisa diganti/dihapus jalur
+// server; bucket login-email pengunci korban dicabut; tulisan
+// destruktif terikat sesi+auth_epoch atomik (in-flight reset
+// tidak selamat); ADMIN_TOKEN dinilai entropi + respons
+// konfigurasi seragam; bucket klaim per target/IP + klaim
+// payload kosong diabaikan (oracle dipersempit); bucket IP
+// IPv6 per /64; entitlement payload stamp server.
 import {
   PLANS, SYNC_PAYLOAD_MAX_BYTES, PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH,
   ORDER_PENDING_TTL_SEC, nowSec, randomId,
@@ -33,6 +46,8 @@ import {
   validSyncLinkId, validateSyncPayload, syncPayloadCounts,
   parseSyncEncryptionKey, encryptSyncPayload, decryptSyncPayload,
   classifySyncMetadata, base64UrlDecode, syncAad, syncMetaExtra,
+  adminTokenStrong, normalizeIpForRateLimit, syncFingerprintValues,
+  stripClientEntitlement,
 } from "./core.js";
 
 const SESSION_DAYS = 30;
@@ -60,7 +75,6 @@ const json = (obj, status = 200, headers = {}) =>
 const err = (status, code) => json({ error: code }, status);
 const reauthErr = () =>
   json({ error: "perlu masuk ulang", code: "reauth_required" }, 401);
-const NO_STORE = { "cache-control": "no-store" };
 class HttpError extends Error {
   constructor(status, code) { super(code); this.status = status; this.code = code; }
 }
@@ -131,10 +145,6 @@ function authConfig(env) {
     sync: Boolean(parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY)),
   };
 }
-function planCheckoutReady(env, planId) {
-  const c = authConfig(env);
-  return planId === "monthly" ? c.checkoutMonthly : c.checkoutPermanent;
-}
 
 // --- Skema aditif idempoten ---
 // Tabel/kolom/indeks baru dibuat bila belum ada; aman dijalankan
@@ -152,6 +162,10 @@ function ensureSchema(env) {
         "CREATE TABLE IF NOT EXISTS sync_link_history(user_id TEXT NOT NULL,link_id TEXT NOT NULL,deleted_at INTEGER NOT NULL,PRIMARY KEY(user_id,link_id))",
         "CREATE TABLE IF NOT EXISTS sync_empty_intents(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,link_id TEXT NOT NULL,expected_version INTEGER NOT NULL,payload_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,used_at INTEGER)",
         "CREATE TABLE IF NOT EXISTS google_token_replays(token_hash TEXT PRIMARY KEY,expires_at INTEGER NOT NULL)",
+        // 0.8.57: provenance fingerprint identitas sesi Muse
+        // (hash saja) per pemilik save berisi.
+        "CREATE TABLE IF NOT EXISTS sync_fingerprints(fingerprint TEXT PRIMARY KEY,user_id TEXT NOT NULL,updated_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_sync_fingerprints_user ON sync_fingerprints(user_id)",
         "CREATE INDEX IF NOT EXISTS idx_payment_events_order ON payment_events(order_id,received_at)",
         "CREATE INDEX IF NOT EXISTS idx_email_tokens_user ON email_tokens(user_id,purpose)",
         "CREATE INDEX IF NOT EXISTS idx_email_tokens_expires ON email_tokens(expires_at)",
@@ -182,6 +196,9 @@ function ensureSchema(env) {
         "ALTER TABLE sessions ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE orders ADD COLUMN fulfil_token TEXT",
         "ALTER TABLE sync_blobs ADD COLUMN empty INTEGER NOT NULL DEFAULT 0",
+        // 0.8.57: inbox ternormalisasi (alias plus/titik Gmail)
+        // untuk klaim basis: alias pemilik tidak meloloskan klaim.
+        "ALTER TABLE users ADD COLUMN email_inbox TEXT",
       ]) { try { await env.DB.prepare(sql).run(); } catch {} }
       // Backfill penanda kosong dari metadata aad:3 server-stamped
       // (empty=true persis; profil-saja lama tidak ditebak karena
@@ -190,6 +207,24 @@ function ensureSchema(env) {
         "UPDATE sync_blobs SET empty=1 WHERE empty=0 " +
         "AND json_valid(metadata) AND json_extract(metadata,'$.aad')=3 " +
         "AND json_extract(metadata,'$.empty')=1").run(); } catch {}
+      // Backfill email_inbox baris lama (JS: normalisasi alias
+      // tidak bisa dinyatakan persis di SQL). Sekali per baris;
+      // baris baru menulisnya saat INSERT.
+      try {
+        for (let page = 0; page < 20; page++) {
+          const rows = await env.DB.prepare(
+            "SELECT id,email FROM users WHERE email_inbox IS NULL " +
+            "AND deleted_at IS NULL LIMIT 5000").all();
+          const list = rows.results ?? rows;
+          for (const row of list) {
+            await env.DB.prepare(
+              "UPDATE users SET email_inbox=? WHERE id=? AND email_inbox IS NULL")
+              .bind(normalizeEmailForRateLimit(row.email) ?? row.email, row.id)
+              .run();
+          }
+          if (list.length < 5000) break;
+        }
+      } catch {}
       await env.DB.batch([
         env.DB.prepare(
           "INSERT OR IGNORE INTO sync_state(user_id,generation,deleted_at) " +
@@ -250,8 +285,10 @@ async function fetchWithTimeout(env, url, init = {}) {
   finally { clearTimeout(timer); }
 }
 function clientIp(req) {
-  const ip = (req.headers.get("cf-connecting-ip") ?? "").trim();
-  return /^[0-9a-fA-F:.]{3,64}$/.test(ip) ? ip : "unknown";
+  // Hanya untuk bucket rate-limit: IPv6 dinormalkan ke /64
+  // (rotasi privacy address tidak mengalahkan bucket per IP),
+  // IPv4 alamat penuh, selain itu satu bucket "unknown".
+  return normalizeIpForRateLimit(req.headers.get("cf-connecting-ip") ?? "");
 }
 // Bucket rate-limit disimpan sebagai hash: email/IP tidak pernah
 // plaintext di DB. Jendela tetap per jam kecuali disebut lain.
@@ -299,7 +336,8 @@ async function requireUser(req, env) {
   const at = nowSec();
   const row = await env.DB.prepare(
     "SELECT u.*,s.token_hash AS _token_hash,s.auth_at AS _auth_at," +
-    "s.last_seen_at AS _last_seen,s.created_at AS _session_created " +
+    "s.last_seen_at AS _last_seen,s.created_at AS _session_created," +
+    "COALESCE(s.auth_epoch,0) AS _auth_epoch " +
     "FROM sessions s JOIN users u ON u.id=s.user_id " +
     "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? " +
     "AND COALESCE(s.last_seen_at,s.created_at)>? AND u.deleted_at IS NULL " +
@@ -309,31 +347,81 @@ async function requireUser(req, env) {
   // Sentuh last_seen maks sekali per jam: idle timeout nyata
   // tanpa write amplification tiap request.
   if (!row._last_seen || row._last_seen < at - 3600) {
-    await env.DB.prepare("UPDATE sessions SET last_seen_at=? WHERE token_hash=?")
+    await env.DB.prepare(
+      "UPDATE sessions SET last_seen_at=? WHERE token_hash=? AND revoked_at IS NULL")
       .bind(at, row._token_hash).run().catch(() => {});
     row._last_seen = at;
   }
   return row;
 }
+// Guard sesi atomik untuk tulisan destruktif/berisi: sesi yang
+// dicabut reset/verify (auth_epoch naik) di tengah request
+// in-flight tidak boleh menyelesaikan tulisannya sesudah
+// pencabutan. Dinilai di pernyataan tulis itu sendiri, bukan
+// hanya requireUser di awal handler. Bind: token_hash, user_id,
+// nowSec. (Batch D1 transaksional, tetapi guard gagal tidak
+// me-rollback pernyataan lain di batch yang sama — tiap
+// pernyataan destruktif wajib membawa guard-nya sendiri.)
+const SESSION_GUARD_SQL =
+  "EXISTS(SELECT 1 FROM sessions s JOIN users u2 ON u2.id=s.user_id " +
+  "WHERE s.token_hash=? AND s.user_id=? AND s.revoked_at IS NULL " +
+  "AND s.expires_at>? AND u2.deleted_at IS NULL " +
+  "AND COALESCE(s.auth_epoch,0)=COALESCE(u2.auth_epoch,0))";
+const sessionGuardBinds = (user) => [user._token_hash, user.id, nowSec()];
+
 // Aksi destruktif wajib autentikasi segar: login dalam 30 menit
 // terakhir, atau password akun ini dikirim ulang di body.
-async function requireRecentAuth(env, user, password) {
+// Re-auth segar: login <=30 menit, password akun ini, ATAU ID
+// token Google segar milik akun ini (body googleIdToken +
+// nonce bila dipakai). Jalur Google menutup macet akun
+// Google-only: tanpa password, aksi destruktif sesudah 30
+// menit dulu mustahil selamanya. Token Google re-auth sekali
+// pakai (replay table yang sama dengan login).
+const googleFromBody = (b) => typeof b?.googleIdToken === "string"
+  ? { idToken: b.googleIdToken, nonce: b?.nonce ?? null } : null;
+async function requireRecentAuth(env, user, password, google = null) {
   const at = nowSec();
   if (user._auth_at && at - user._auth_at <= REAUTH_WINDOW_SEC) return true;
-  if (typeof password === "string" && password.length <= PASSWORD_MAX_LENGTH &&
-      user.password_hash && await verifyPassword(password, user.password_hash)) {
-    await env.DB.prepare("UPDATE sessions SET auth_at=?,last_seen_at=? WHERE token_hash=?")
-      .bind(at, at, user._token_hash).run();
+  const markFresh = async () => {
+    const res = await env.DB.prepare(
+      "UPDATE sessions SET auth_at=?,last_seen_at=? WHERE token_hash=? " +
+      "AND revoked_at IS NULL AND COALESCE(auth_epoch,0)=" +
+      "(SELECT COALESCE(auth_epoch,0) FROM users WHERE id=?)")
+      .bind(at, at, user._token_hash, user.id).run();
+    if (changesOf(res) !== 1) return false;
     user._auth_at = at;
     return true;
+  };
+  if (typeof password === "string" && password.length <= PASSWORD_MAX_LENGTH &&
+      user.password_hash && await verifyPassword(password, user.password_hash))
+    return markFresh();
+  if (google && env.GOOGLE_CLIENT_ID) {
+    const verified = await verifyGoogleIdToken(env, google.idToken, google.nonce);
+    if (verified.ok) {
+      const ident = await env.DB.prepare(
+        "SELECT user_id FROM identities WHERE provider='google' AND subject=?")
+        .bind(verified.payload.sub).first();
+      const email = normalizeEmail(verified.payload.email);
+      if (ident?.user_id === user.id || (!ident && email === user.email))
+        return markFresh();
+    }
   }
   return false;
 }
 async function entitlement(env, userId) {
   return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
 }
-function mePayload(user, ent) {
+async function mePayload(env, user, ent) {
+  // Kontrak app 0.8.57: hasPassword/authProvider menentukan
+  // jalur reauth destruktif (password vs masuk Google ulang).
+  // authProvider google hanya bila identity Google tertaut;
+  // akun email+password tanpa identity = email.
+  const ident = await env.DB.prepare(
+    "SELECT provider FROM identities WHERE user_id=? AND provider='google'")
+    .bind(user.id).first().catch(() => null);
   return { accountId: user.id, email: user.email, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
+    hasPassword: Boolean(user.password_hash),
+    authProvider: ident ? "google" : "email",
     ...premiumStatus(ent) };
 }
 
@@ -455,8 +543,8 @@ async function register(req, env, ctx = null) {
     const user = { id: randomId(), email };
     try {
       await env.DB.prepare(
-        "INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)"
-      ).bind(user.id, email, passwordHash, nowSec()).run();
+        "INSERT INTO users(id,email,password_hash,created_at,email_inbox) VALUES(?,?,?,?,?)"
+      ).bind(user.id, email, passwordHash, nowSec(), inbox).run();
       await issueEmailToken(env, user, "verify", ctx);
       await audit(env, user.id, "register");
       // Selalu "queued" yang sama di semua jalur 202: status
@@ -484,12 +572,14 @@ async function login(req, env) {
   if (!email || typeof b?.password !== "string" || b.password.length > PASSWORD_MAX_LENGTH)
     return err(400, "tidak valid");
   const ip = clientIp(req);
-  // Anti-lockout: batas ketat per email+IP dan per IP; bucket per
-  // email saja longgar (100/jam) supaya penyerang tidak mengunci
-  // korban dari IP lain.
+  // Anti-lockout: batas ketat per email+IP dan per IP (/64 untuk
+  // IPv6). Bucket per email saja DICABUT (0.8.57): penyerang
+  // terdistribusi mengisinya 100/jam lalu korban terkunci dari
+  // IP-nya sendiri walau password benar. Sisa risiko jujur:
+  // tebakan terdistribusi banyak IP hanya dibatasi per IP +
+  // PBKDF2; tidak ada bucket yang mengunci korban.
   if (!(await rateLimits(env, [
-    [`login:${email}:${ip}`, 10], [`login-ip:${ip}`, 100],
-    [`login-email:${email}`, 100]])))
+    [`login:${email}:${ip}`, 10], [`login-ip:${ip}`, 100]])))
     return err(429, "terlalu sering");
   const user = await env.DB.prepare(
     "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
@@ -501,28 +591,28 @@ async function login(req, env) {
   const token = await createSession(env, user.id, user.auth_epoch ?? 0);
   if (!token) return err(401, "email atau password salah");
   await audit(env, user.id, "login_email");
-  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+  return json({ token, ...(await mePayload(env, user, await entitlement(env, user.id))) });
 }
 
 // Verifikasi ID token Google RS256 terhadap JWKS Google. aud wajib
 // GOOGLE_CLIENT_ID owner; tanpa itu endpoint tertutup.
 let jwksCache = { clientId: null, at: 0, keys: [] };
 let jwksUnknownKidRefreshAt = 0;
-async function googleLogin(req, env) {
-  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
-  const ip = clientIp(req);
-  if (!(await rateLimits(env, [[`google-ip:${ip}`, 120]])))
-    return err(429, "terlalu sering");
-  const b = await bodyJson(req);
-  if (typeof b?.idToken !== "string" || b.idToken.length > 8192)
-    return err(400, "token tidak valid");
-  const parts = b.idToken.split(".");
-  if (parts.length !== 3 || parts.some((p) => !p)) return err(400, "token tidak valid");
+// Verifikasi ID token Google bersama login + re-auth
+// destruktif: klaim, JWKS/rotasi kid, tanda tangan RS256, dan
+// konsumsi sekali pakai (replay) persis sama di kedua jalur.
+// {ok:true,payload} atau {ok:false,status,code}.
+async function verifyGoogleIdToken(env, idToken, nonce = null) {
+  const fail = (status, code) => ({ ok: false, status, code });
+  if (typeof idToken !== "string" || idToken.length > 8192)
+    return fail(400, "token tidak valid");
+  const parts = idToken.split(".");
+  if (parts.length !== 3 || parts.some((p) => !p)) return fail(400, "token tidak valid");
   const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
   let header, payload;
-  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return err(400, "token tidak valid"); }
-  if (!validateGoogleClaims(header, payload, env.GOOGLE_CLIENT_ID, nowSec(), b?.nonce ?? null))
-    return err(401, "token ditolak");
+  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return fail(400, "token tidak valid"); }
+  if (!validateGoogleClaims(header, payload, env.GOOGLE_CLIENT_ID, nowSec(), nonce ?? null))
+    return fail(401, "token ditolak");
   // kid tak dikenal pada cache segar = kemungkinan rotasi kunci:
   // refresh JWKS sekali, lalu cooldown 5 menit untuk kid asing
   // berikutnya supaya kid acak tidak memicu fetch berulang.
@@ -542,33 +632,44 @@ async function googleLogin(req, env) {
   }
   let refreshed = false;
   if (Date.now() - jwksCache.at > 3600e3) {
-    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    if (!(await fetchJwks())) return fail(502, "jwks google gagal");
     refreshed = true;
   }
   let jwk = jwksCache.keys.find((k) => k?.kid === header.kid);
   if (!jwk && !refreshed) {
     if (Date.now() - jwksUnknownKidRefreshAt < 300e3)
-      return err(401, "kunci google tidak dikenal");
+      return fail(401, "kunci google tidak dikenal");
     jwksUnknownKidRefreshAt = Date.now();
-    if (!(await fetchJwks())) return err(502, "jwks google gagal");
+    if (!(await fetchJwks())) return fail(502, "jwks google gagal");
     jwk = jwksCache.keys.find((k) => k?.kid === header.kid);
   }
-  if (!jwk) return err(401, "kunci google tidak dikenal");
+  if (!jwk) return fail(401, "kunci google tidak dikenal");
   let ok = false;
   try {
     const key = await crypto.subtle.importKey("jwk", jwk,
       { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
     ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key,
       base64UrlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
-  } catch { return err(401, "tanda tangan google tidak valid"); }
-  if (!ok) return err(401, "tanda tangan google tidak valid");
+  } catch { return fail(401, "tanda tangan google tidak valid"); }
+  if (!ok) return fail(401, "tanda tangan google tidak valid");
   // ID token sekali pakai: token bocor yang sudah dipakai sah
   // tidak bisa di-replay sampai exp.
   try {
     await env.DB.prepare(
       "INSERT INTO google_token_replays(token_hash,expires_at) VALUES(?,?)"
-    ).bind(await sha256Hex(b.idToken), payload.exp).run();
-  } catch { return err(401, "token ditolak"); }
+    ).bind(await sha256Hex(idToken), payload.exp).run();
+  } catch { return fail(401, "token ditolak"); }
+  return { ok: true, payload };
+}
+async function googleLogin(req, env) {
+  if (!env.GOOGLE_CLIENT_ID) return err(501, "google belum dikonfigurasi");
+  const ip = clientIp(req);
+  if (!(await rateLimits(env, [[`google-ip:${ip}`, 120]])))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req);
+  const verified = await verifyGoogleIdToken(env, b?.idToken, b?.nonce ?? null);
+  if (!verified.ok) return err(verified.status, verified.code);
+  const payload = verified.payload;
   const email = normalizeEmail(payload.email);
   const findIdent = () => env.DB.prepare(
     "SELECT user_id FROM identities WHERE provider='google' AND subject=?")
@@ -602,8 +703,9 @@ async function googleLogin(req, env) {
       user = { id: randomId(), email, email_verified_at: nowSec() };
       try {
         await env.DB.prepare(
-          "INSERT INTO users(id,email,email_verified_at,created_at) VALUES(?,?,?,?)"
-        ).bind(user.id, email, nowSec(), nowSec()).run();
+          "INSERT INTO users(id,email,email_verified_at,created_at,email_inbox) VALUES(?,?,?,?,?)"
+        ).bind(user.id, email, nowSec(), nowSec(),
+          normalizeEmailForRateLimit(email) ?? email).run();
       } catch {
         // Race buat akun email sama: pakai baris pemenang.
         user = await env.DB.prepare(
@@ -643,7 +745,7 @@ async function googleLogin(req, env) {
   const token = await createSession(env, user.id, user.auth_epoch ?? 0);
   if (!token) return err(401, "token ditolak");
   await audit(env, user.id, "login_google");
-  return json({ token, ...mePayload(user, await entitlement(env, user.id)) });
+  return json({ token, ...(await mePayload(env, user, await entitlement(env, user.id))) });
 }
 
 async function checkout(req, env, user) {
@@ -655,7 +757,7 @@ async function checkout(req, env, user) {
   // Hanya syarat plan ini: plan lain belum terkonfigurasi tidak
   // memblokir plan yang sudah siap. planConfig sudah mewajibkan
   // host Lynk resmi.
-  if (!planCheckoutReady(env, plan.id) || !base)
+  if (!planConfig(env, plan.id).ready || !base)
     return err(501, "pembayaran belum dikonfigurasi");
   const checkoutUrl = (orderId) => {
     const url = new URL(base);
@@ -671,8 +773,9 @@ async function checkout(req, env, user) {
   // link lama tidak bisa dibayar sesudah plan ini aktif (dobel
   // bayar tanpa tambahan entitlement).
   await env.DB.prepare(
-    "UPDATE orders SET status='expired' WHERE user_id=? AND plan<>? AND status='pending'")
-    .bind(user.id, plan.id).run();
+    "UPDATE orders SET status='expired' WHERE user_id=? AND plan<>? " +
+    `AND status='pending' AND ${SESSION_GUARD_SQL}`)
+    .bind(user.id, plan.id, ...sessionGuardBinds(user)).run();
   // Order pending segar plan ini dipakai ulang, bukan order kedua
   // yang bisa ikut terbayar (dobel bayar). Pending kedaluwarsa /
   // harga snapshot beda ditutup, order baru dibuat.
@@ -685,14 +788,19 @@ async function checkout(req, env, user) {
       checkoutUrl: checkoutUrl(pending.id), reused: true });
   }
   if (pending) await env.DB.prepare(
-    "UPDATE orders SET status='expired' WHERE id=? AND status='pending'")
-    .bind(pending.id).run();
+    "UPDATE orders SET status='expired' WHERE id=? AND status='pending' " +
+    `AND ${SESSION_GUARD_SQL}`)
+    .bind(pending.id, ...sessionGuardBinds(user)).run();
   if (!(await rateLimit(env, `checkout:${user.id}`, 20))) return err(429, "terlalu sering");
   const orderId = randomToken(18);
   try {
-    await env.DB.prepare(
-      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) VALUES(?,?,?,?,?)"
-    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec()).run();
+    const inserted = await env.DB.prepare(
+      "INSERT INTO orders(id,user_id,plan,price_idr,created_at) " +
+      `SELECT ?,?,?,?,? WHERE ${SESSION_GUARD_SQL}`
+    ).bind(orderId, user.id, plan.id, plan.priceIdr, nowSec(),
+      ...sessionGuardBinds(user)).run();
+    // Sesi dicabut reset di tengah checkout: order tidak lahir.
+    if (changesOf(inserted) !== 1) return err(401, "belum masuk");
   } catch {
     // Race dua checkout bersamaan: unique pending menang satu,
     // yang kalah memakai order pemenang, bukan order kedua.
@@ -1000,21 +1108,48 @@ async function decryptBlob(env, user, blob, cls) {
 // penanda empty server atau metadata aad:3 empty) tidak
 // memblokir pewarisan. Legacy tak terbaca tetap memblokir
 // (isinya tidak bisa dibuktikan kosong, fail-closed).
+// Pemilik dicocokkan per INBOX ternormalisasi (alias plus /
+// titik Gmail = inbox sama): mengklaim dengan alias pemilik
+// tidak meloloskan klaim. Bind: claimInbox, userId.
 const CLAIM_BLOCK_SQL =
   "EXISTS(SELECT 1 FROM users u JOIN sync_blobs sb ON sb.user_id=u.id " +
-  "WHERE u.email=? AND u.id<>? AND u.deleted_at IS NULL " +
+  "WHERE COALESCE(u.email_inbox,u.email)=? AND u.id<>? " +
+  "AND u.deleted_at IS NULL " +
   "AND COALESCE(sb.empty,0)=0 AND NOT (CASE WHEN json_valid(sb.metadata) " +
   "THEN COALESCE(json_extract(sb.metadata,'$.aad')=3 AND " +
   "json_extract(sb.metadata,'$.empty')=1,0) ELSE 0 END))";
-async function claimBlocked(env, claimOwner, userId) {
-  if (!claimOwner) return false;
+async function claimBlocked(env, claimInbox, userId) {
+  if (!claimInbox) return false;
   const row = await env.DB.prepare(`SELECT 1 AS x WHERE ${CLAIM_BLOCK_SQL}`)
-    .bind(claimOwner, userId).first();
+    .bind(claimInbox, userId).first();
   return Boolean(row);
 }
-// Konflik PUT seragam: klaim gagal tidak bisa dibedakan dari
-// konflik versi biasa (oracle keberadaan save ditutup sejauh
-// respons; sisa oracle sukses/gagal dibatasi bucket klaim).
+// Provenance fingerprint: identitas sesi yang masih tersimpan
+// berisi milik akun lain memblokir PUT ini walau stamp dicopot
+// dan klaim tidak dideklarasikan (laundering). Bind: hash...,
+// userId. Fingerprint basi milik akun yang save-nya sudah
+// kosong/terhapus tidak memblokir (pewarisan sesudah unlink).
+const fingerprintBlockSql = (n) => n === 0 ? "" :
+  " AND NOT EXISTS(SELECT 1 FROM sync_fingerprints f " +
+  "JOIN users fu ON fu.id=f.user_id " +
+  "JOIN sync_blobs fsb ON fsb.user_id=f.user_id " +
+  `WHERE f.fingerprint IN (${Array(n).fill("?").join(",")}) ` +
+  "AND f.user_id<>? AND fu.deleted_at IS NULL " +
+  "AND COALESCE(fsb.empty,0)=0 AND NOT (CASE WHEN json_valid(fsb.metadata) " +
+  "THEN COALESCE(json_extract(fsb.metadata,'$.aad')=3 AND " +
+  "json_extract(fsb.metadata,'$.empty')=1,0) ELSE 0 END))";
+async function fingerprintBlocked(env, hashes, userId) {
+  if (!hashes.length) return false;
+  const row = await env.DB.prepare(
+    `SELECT 1 AS x WHERE 1=1${fingerprintBlockSql(hashes.length)
+      .replace(" AND NOT EXISTS", " AND EXISTS")}`)
+    .bind(...hashes, userId).first();
+  return Boolean(row);
+}
+// Konflik PUT seragam: klaim/fingerprint gagal tidak bisa
+// dibedakan dari konflik versi biasa (oracle keberadaan save
+// ditutup sejauh respons; sisa oracle sukses/gagal dibatasi
+// bucket klaim per akun/target/IP).
 const syncVersionConflict = (generation) =>
   json({ error: "versi sesi berubah", blobVersion: generation }, 409);
 
@@ -1034,7 +1169,8 @@ async function syncPut(req, env, user) {
   if (expected.error || expected.value === null)
     return err(400, "expectedVersion wajib");
   // Klaim pemilik basis: email penuh saja. Tersamar (mask) bukan
-  // identitas dan ditolak; klaim atas email sendiri tidak berarti.
+  // identitas dan ditolak; klaim atas inbox sendiri (termasuk
+  // alias sendiri) tidak berarti.
   let claimOwner = null;
   if (b?.claimOwnerEmail !== undefined && b.claimOwnerEmail !== null) {
     claimOwner = normalizeEmail(b.claimOwnerEmail);
@@ -1047,31 +1183,54 @@ async function syncPut(req, env, user) {
     ? b.emptyIntentToken : null;
   const key = parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY);
   if (!key) return err(503, "sync belum tersedia");
-  // Server menstempel owner dari sesi; stamp klien yang cocok
-  // ditimpa nilai server yang sama, yang tidak cocok sudah
-  // ditolak validateSyncPayload di atas.
-  const parsed = JSON.parse(b.payload);
+  // Server menstempel owner + entitlement dari sesi/baris
+  // entitlement; stamp klien yang cocok ditimpa, yang tidak
+  // cocok sudah ditolak validateSyncPayload, field premium
+  // buatan klien dibuang (prefs kosmetik Premium digerbang
+  // aplikasi dengan stamp server ini, bukan kata payload).
+  const parsed = stripClientEntitlement(JSON.parse(b.payload));
   const counts = syncPayloadCounts(parsed);
   parsed.ownerAccountId = user.id;
   parsed.ownerEmailMasked = maskEmail(user.email);
+  parsed.premium = premiumStatus(await entitlement(env, user.id));
   const stampedPayload = JSON.stringify(parsed);
   const state = await ensureSyncState(env, user.id);
   const generation = state?.generation ?? 0;
   const existing = await env.DB.prepare(
     "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
     .bind(user.id).first();
-  // Klaim dinilai di SEMUA cabang (INSERT pertama maupun UPDATE
-  // save sendiri yang sudah ada): PUT kosong dulu lalu PUT basis
-  // orang lain tidak lagi mencuci klaim. Bucket klaim ketat
-  // membatasi probing oracle; guard atomik yang sama juga ada
-  // di pernyataan tulis tiap cabang untuk race save pemilik.
-  if (claimOwner) {
-    if (!(await rateLimit(env, `sync-claim:${user.id}`, 10)))
+  // Klaim hanya dinilai untuk payload BERISI: klaim payload
+  // kosong tidak mewariskan apa pun dan hanya jadi oracle
+  // keberadaan save pemilik, jadi diabaikan. Payload berisi
+  // dinilai di SEMUA cabang (INSERT maupun UPDATE): PUT kosong
+  // dulu lalu PUT basis orang lain tidak mencuci klaim.
+  // Bucket per akun + per target inbox + per IP membatasi
+  // probing oracle walau akun penyerang berganti-ganti.
+  let claimInbox = null;
+  if (claimOwner && !counts.empty) {
+    claimInbox = normalizeEmailForRateLimit(claimOwner) ?? claimOwner;
+    const ownInbox = normalizeEmailForRateLimit(user.email) ?? user.email;
+    if (claimInbox === ownInbox) claimInbox = null;
+  }
+  if (claimInbox) {
+    if (!(await rateLimits(env, [
+      [`sync-claim:${user.id}`, 10],
+      [`sync-claim-target:${claimInbox}`, 30],
+      [`sync-claim-ip:${clientIp(req)}`, 30]])))
       return err(429, "terlalu sering");
-    if (await claimBlocked(env, claimOwner, user.id)) {
+    if (await claimBlocked(env, claimInbox, user.id)) {
       await audit(env, user.id, "sync_put_conflict", "klaim-pemilik-lain");
       return syncVersionConflict(generation);
     }
+  }
+  // Fingerprint provenance dinilai tanpa syarat deklarasi:
+  // payload curian yang stamp-nya dicopot tetap tertangkap
+  // selama pemilik pertama masih menyimpan sesi yang sama.
+  const fpHashes = await Promise.all(syncFingerprintValues(parsed)
+    .map((v) => sha256Hex(`nodvane-fp-v1:${v}`)));
+  if (await fingerprintBlocked(env, fpHashes, user.id)) {
+    await audit(env, user.id, "sync_put_conflict", "fingerprint-pemilik-lain");
+    return syncVersionConflict(generation);
   }
   const nextVersion = generation + 1;
   const { ciphertext, nonce } = await encryptSyncPayload(
@@ -1084,30 +1243,159 @@ async function syncPut(req, env, user) {
   const at = nowSec();
   const bumpState = env.DB.prepare(
     "UPDATE sync_state SET generation=generation+1 WHERE user_id=? AND generation=? " +
-    "AND EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=? AND blob_version=?)")
-    .bind(user.id, generation, user.id, nextVersion);
+    "AND EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=? AND blob_version=?) " +
+    `AND ${SESSION_GUARD_SQL}`)
+    .bind(user.id, generation, user.id, nextVersion,
+      ...sessionGuardBinds(user));
+  // Guard bersama tiap pernyataan tulis blob: sesi hidup +
+  // epoch kini (in-flight reset kalah), klaim alias, fingerprint.
+  const writeGuardSql =
+    ` AND ${SESSION_GUARD_SQL} AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})` +
+    fingerprintBlockSql(fpHashes.length);
+  const writeGuardBinds = [...sessionGuardBinds(user),
+    claimInbox, claimInbox, user.id,
+    ...(fpHashes.length ? [...fpHashes, user.id] : [])];
+  // Registrasi fingerprint hanya bila blob tulisan INI yang
+  // mendarat (ciphertext unik per PUT): kalah race tidak
+  // mendaftarkan/menghapus fingerprint siapa pun. PUT kosong /
+  // menyusut membersihkan fingerprint sesi yang sudah pergi,
+  // pewarisan sesudahnya tidak terblokir basi.
+  const fingerprintStmts = () => {
+    const landed = "EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=? AND ciphertext=?)";
+    const stmts = [fpHashes.length
+      ? env.DB.prepare(
+          "DELETE FROM sync_fingerprints WHERE user_id=? " +
+          `AND fingerprint NOT IN (${fpHashes.map(() => "?").join(",")}) ` +
+          `AND ${landed}`)
+          .bind(user.id, ...fpHashes, user.id, ciphertext)
+      : env.DB.prepare(
+          `DELETE FROM sync_fingerprints WHERE user_id=? AND ${landed}`)
+          .bind(user.id, user.id, ciphertext)];
+    if (fpHashes.length) {
+      stmts.push(env.DB.prepare(
+        "INSERT OR IGNORE INTO sync_fingerprints(fingerprint,user_id,updated_at) " +
+        fpHashes.map(() =>
+          `SELECT ?,?,? WHERE ${landed}`).join(" UNION ALL "))
+        .bind(...fpHashes.flatMap((h) => [h, user.id, at, user.id, ciphertext])));
+    }
+    return stmts;
+  };
+  const finishBatch = async (stmts, blobIndex) => {
+    const results = await env.DB.batch(stmts);
+    if (changesOf(results?.[blobIndex]) !== 1) {
+      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+      const now = await ensureSyncState(env, user.id);
+      return syncVersionConflict(now?.generation ?? generation);
+    }
+    await audit(env, user.id, "sync_put",
+      `v${nextVersion} ${payloadBytes}B` +
+      (counts.empty ? " kosong" : "") + (claimInbox ? " klaim" : ""));
+    return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
+      versionGuard: true });
+  };
+  // Recovery eksplisit: ganti blob legacy/rusak/beda-link yang
+  // macet (termasuk linkId lama hilang) hanya dengan flag
+  // recoveryReplace + re-auth segar. Sync otomatis tidak
+  // pernah mengirim flag ini, jadi save tidak terganti diam-diam.
+  const recoveryReplace = b?.recoveryReplace === true;
+  const requireRecoveryAuth = async () => {
+    if (!recoveryReplace) return false;
+    return requireRecentAuth(env, user, b?.password, googleFromBody(b));
+  };
 
   if (existing) {
     const cls = classifySyncMetadata(existing.metadata);
-    // Blob yang versinya bukan generasi kini, atau linknya ada
-    // di riwayat tombstone, adalah sisa restore sesudah DELETE:
-    // tidak disajikan/ditimpa hidup lagi, konflik seragam.
     const existingLink = cls.kind === "v2" ? cls.linkId : null;
     const tombstoned = existingLink && await env.DB.prepare(
       "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
       .bind(user.id, existingLink).first();
-    if (existing.blob_version !== generation || tombstoned) {
+    const deadBlob = existing.blob_version < generation ||
+      (existing.blob_version === generation && Boolean(tombstoned));
+    if (deadBlob) {
+      // Sisa restore sesudah DELETE (beda-link termasuk): blob
+      // sudah mati, PUT link baru dengan expectedVersion =
+      // generasi kini menggantinya atomik — tidak macet
+      // permanen menunggu DELETE link lama yang tak dikenal
+      // aplikasi. Link lama yang ter-tombstone tetap ditolak.
+      if (expected.value !== generation) {
+        await audit(env, user.id, "sync_put_conflict", "generasi-tombstone");
+        return syncVersionConflict(generation);
+      }
+      const history = await env.DB.prepare(
+        "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+        .bind(user.id, b.linkId).first();
+      if (history) {
+        await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
+        return json({ error: "sesi sudah dihapus, taut ulang",
+          blobVersion: generation, linkId: b.linkId }, 409);
+      }
+      return finishBatch([
+        env.DB.prepare(
+          "UPDATE sync_blobs SET ciphertext=?,metadata=?,blob_version=?,updated_at=?,empty=? " +
+          "WHERE user_id=? AND blob_version=? " +
+          "AND EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
+          "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?)" +
+          writeGuardSql)
+          .bind(ciphertext, metadata, nextVersion, at,
+            counts.empty ? 1 : 0, user.id, existing.blob_version,
+            user.id, generation, user.id, b.linkId, ...writeGuardBinds),
+        bumpState, ...fingerprintStmts(),
+      ], 0);
+    }
+    if (existing.blob_version !== generation) {
+      // Blob lebih baru dari generasi (state rollback): fail-
+      // closed, jangan timpa save yang mungkin lebih segar.
       await audit(env, user.id, "sync_put_conflict", "generasi-tombstone");
       return syncVersionConflict(generation);
     }
+    // Cabang recovery blob hidup tapi macet: legacy, beda-link,
+    // atau tidak terdekripsi. Tanpa flag+re-auth jawaban lama
+    // persis (409/410); dengan keduanya blob diganti dan link
+    // lama masuk riwayat tombstone sesudah tulisan mendarat.
+    const replaceStuckBlob = async (oldLink) => {
+      const stmts = [env.DB.prepare(
+        "UPDATE sync_blobs SET ciphertext=?,metadata=?,blob_version=?,updated_at=?,empty=? " +
+        "WHERE user_id=? AND blob_version=? " +
+        "AND EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
+        "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?)" +
+        writeGuardSql)
+        .bind(ciphertext, metadata, nextVersion, at,
+          counts.empty ? 1 : 0, user.id, existing.blob_version,
+          user.id, generation, user.id, b.linkId, ...writeGuardBinds)];
+      if (oldLink && oldLink !== b.linkId) {
+        stmts.push(env.DB.prepare(
+          "INSERT OR IGNORE INTO sync_link_history(user_id,link_id,deleted_at) " +
+          "SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM sync_blobs " +
+          "WHERE user_id=? AND ciphertext=?)")
+          .bind(user.id, oldLink, at, user.id, ciphertext));
+      }
+      stmts.push(bumpState, ...fingerprintStmts());
+      return finishBatch(stmts, 0);
+    };
     if (cls.kind === "legacy") {
+      if (expected.value === generation && await requireRecoveryAuth()) {
+        let oldLink = null;
+        try {
+          const meta = JSON.parse(existing.metadata);
+          if (validSyncLinkId(meta?.linkId)) oldLink = meta.linkId;
+        } catch {}
+        return replaceStuckBlob(oldLink);
+      }
       await audit(env, user.id, "sync_put_conflict", "legacy");
+      let legacyLink = null;
+      try {
+        const meta = JSON.parse(existing.metadata);
+        if (validSyncLinkId(meta?.linkId)) legacyLink = meta.linkId;
+      } catch {}
       return json({ error: "sesi lama, taut ulang",
-        blobVersion: generation }, 409);
+        blobVersion: generation, linkId: legacyLink }, 409);
     }
     if (cls.linkId !== b.linkId) {
+      if (expected.value === generation && await requireRecoveryAuth())
+        return replaceStuckBlob(cls.linkId);
       await audit(env, user.id, "sync_put_conflict", "link-beda");
-      return err(409, "sesi sudah tertaut");
+      return json({ error: "sesi sudah tertaut",
+        blobVersion: generation, linkId: cls.linkId }, 409);
     }
     if (expected.value !== existing.blob_version || expected.value !== generation) {
       await audit(env, user.id, "sync_put_conflict", "versi-berubah");
@@ -1115,19 +1403,35 @@ async function syncPut(req, env, user) {
     }
     // Guard dekripsi: save lama wajib terbaca dan kekosongannya
     // dinilai dari isi terdekripsi, bukan metadata yang bisa
-    // diubah tulis DB terbatas. Tidak terbaca = taut ulang.
+    // diubah tulis DB terbatas. Tidak terbaca = recovery/410.
     let existingCounts;
     try {
       existingCounts = syncPayloadCounts(
         JSON.parse(await decryptBlob(env, user, existing, cls)));
     } catch {
+      if (await requireRecoveryAuth()) return replaceStuckBlob(null);
       await audit(env, user.id, "sync_put_conflict", "tidak-terbaca");
-      return err(410, "sesi tersimpan tidak terbaca, taut ulang");
+      return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
+        blobVersion: generation, linkId: cls.linkId }, 410);
     }
     // Save kosong tidak menimpa save berisi atas kata klien saja
     // (explicitEmpty diabaikan): wajib intent terbitan server
     // yang terikat user+link+versi+hash payload dan sekali pakai.
     const needsIntent = counts.empty && !existingCounts.empty;
+    // PUT menyusut (sesi berkurang, belum kosong) adalah
+    // destruktif sebagian: token curian saja tidak cukup,
+    // wajib auth segar/password/Google. Sync rutin yang
+    // menambah/memperbarui sesi tidak menyusut dan tidak
+    // diganggu. Sisa jujur: ganti-isi jumlah sama dengan token
+    // curian = kompromi akun, diterima model sync otomatis.
+    const shrinks = !counts.empty && !existingCounts.empty &&
+      counts.accounts + counts.externalAgents <
+        existingCounts.accounts + existingCounts.externalAgents;
+    if (shrinks &&
+        !(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) {
+      await audit(env, user.id, "sync_put_conflict", "menyusut-tanpa-reauth");
+      return reauthErr();
+    }
     let intentHash = null;
     let payloadHash = null;
     if (needsIntent) {
@@ -1157,14 +1461,14 @@ async function syncPut(req, env, user) {
       "AND used_at IS NULL AND expires_at>?")
       .bind(at, intentHash, user.id, b.linkId, expected.value,
         payloadHash, at));
+    const blobIndex = stmts.length;
     stmts.push(env.DB.prepare(
       "UPDATE sync_blobs SET ciphertext=?,metadata=?,blob_version=?,updated_at=?,empty=? " +
       "WHERE user_id=? AND blob_version=? " +
       "AND json_extract(metadata,'$.v')=2 AND json_extract(metadata,'$.linkId')=? " +
       "AND EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
-      "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?) " +
-      "AND EXISTS(SELECT 1 FROM users WHERE id=? AND deleted_at IS NULL) " +
-      `AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})` +
+      "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?)" +
+      writeGuardSql +
       (needsIntent
         ? " AND EXISTS(SELECT 1 FROM sync_empty_intents WHERE token_hash=? " +
           "AND user_id=? AND link_id=? AND expected_version=? AND payload_hash=? " +
@@ -1172,64 +1476,40 @@ async function syncPut(req, env, user) {
         : ""))
       .bind(ciphertext, metadata, nextVersion, at, counts.empty ? 1 : 0,
         user.id, expected.value, b.linkId,
-        user.id, generation, user.id, b.linkId, user.id,
-        claimOwner, claimOwner, user.id,
+        user.id, generation, user.id, b.linkId, ...writeGuardBinds,
         ...(needsIntent
           ? [intentHash, user.id, b.linkId, expected.value, payloadHash]
           : [])));
-    stmts.push(bumpState);
-    const results = await env.DB.batch(stmts);
-    if (changesOf(results?.[needsIntent ? 1 : 0]) !== 1) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      const now = await ensureSyncState(env, user.id);
-      return json({ error: "versi sesi berubah",
-        blobVersion: now?.generation ?? generation }, 409);
-    }
-  } else {
-    if (expected.value !== generation) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
-    }
-    const history = await env.DB.prepare(
-      "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
-      .bind(user.id, b.linkId).first();
-    if (history) {
-      await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
-      return err(409, "sesi sudah dihapus, taut ulang");
-    }
-    // INSERT kondisional satu pernyataan: generasi, riwayat
-    // tombstone, ketiadaan blob, dan klaim pemilik dinilai atomik
-    // bersama tulisan — race PUT/DELETE/save pemilik tidak bisa
-    // menyelip di antara cek dan tulis.
-    const results = await env.DB.batch([
-      env.DB.prepare(
-        "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at,empty) " +
-        "SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
-        "AND NOT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=?) " +
-        "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?) " +
-        "AND EXISTS(SELECT 1 FROM users WHERE id=? AND deleted_at IS NULL) " +
-        `AND (? IS NULL OR NOT ${CLAIM_BLOCK_SQL})`)
-        .bind(user.id, ciphertext, metadata, nextVersion, at,
-          counts.empty ? 1 : 0,
-          user.id, generation, user.id, user.id, b.linkId, user.id,
-          claimOwner, claimOwner, user.id),
-      bumpState,
-    ]);
-    if (changesOf(results?.[0]) !== 1) {
-      // Kalah race (termasuk klaim yang baru terblokir):
-      // respons seragam, sebab persis hanya di audit server.
-      const nowState = await ensureSyncState(env, user.id);
-      await audit(env, user.id, "sync_put_conflict",
-        claimOwner && await claimBlocked(env, claimOwner, user.id)
-          ? "klaim-pemilik-lain" : "versi-berubah");
-      return syncVersionConflict(nowState?.generation ?? generation);
-    }
+    stmts.push(bumpState, ...fingerprintStmts());
+    return finishBatch(stmts, blobIndex);
   }
-  await audit(env, user.id, "sync_put",
-    `v${nextVersion} ${payloadBytes}B` +
-    (counts.empty ? " kosong" : "") + (claimOwner ? " klaim" : ""));
-  return json({ ok: true, blobVersion: nextVersion, updatedAt: at,
-    versionGuard: true });
+  if (expected.value !== generation) {
+    await audit(env, user.id, "sync_put_conflict", "versi-berubah");
+    return json({ error: "versi sesi berubah", blobVersion: generation }, 409);
+  }
+  const history = await env.DB.prepare(
+    "SELECT link_id FROM sync_link_history WHERE user_id=? AND link_id=?")
+    .bind(user.id, b.linkId).first();
+  if (history) {
+    await audit(env, user.id, "sync_put_conflict", "tombstone-link-lama");
+    return json({ error: "sesi sudah dihapus, taut ulang",
+      blobVersion: generation, linkId: b.linkId }, 409);
+  }
+  // INSERT kondisional satu pernyataan: generasi, riwayat
+  // tombstone, ketiadaan blob, sesi/epoch, klaim alias, dan
+  // fingerprint dinilai atomik bersama tulisan.
+  return finishBatch([
+    env.DB.prepare(
+      "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at,empty) " +
+      "SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sync_state WHERE user_id=? AND generation=?) " +
+      "AND NOT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id=?) " +
+      "AND NOT EXISTS(SELECT 1 FROM sync_link_history WHERE user_id=? AND link_id=?)" +
+      writeGuardSql)
+      .bind(user.id, ciphertext, metadata, nextVersion, at,
+        counts.empty ? 1 : 0,
+        user.id, generation, user.id, user.id, b.linkId, ...writeGuardBinds),
+    bumpState, ...fingerprintStmts(),
+  ], 0);
 }
 
 // Blob hidup = versi persis generasi kini dan link tidak ada
@@ -1256,32 +1536,48 @@ async function syncEmptyIntent(req, env, user) {
       !Number.isInteger(b?.expectedVersion) || b.expectedVersion < 0 ||
       typeof b?.payloadHash !== "string" || !/^[0-9a-f]{64}$/.test(b.payloadHash))
     return err(400, "intent tidak valid");
-  if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
+  if (!(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) return reauthErr();
   const state = await ensureSyncState(env, user.id);
   const generation = state?.generation ?? 0;
   const blob = await env.DB.prepare(
     "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
     .bind(user.id).first();
-  if (!blob || await syncBlobTombstoned(env, user.id, blob, generation))
+  if (!blob || await syncBlobTombstoned(env, user.id, blob, generation)) {
+    const deadCls = blob ? classifySyncMetadata(blob.metadata) : null;
     return json({ error: "belum ada sesi tersimpan", exists: false,
-      blobVersion: generation }, 404);
+      blobVersion: generation,
+      linkId: deadCls?.kind === "v2" ? deadCls.linkId : null }, 404);
+  }
   const cls = classifySyncMetadata(blob.metadata);
-  if (cls.kind === "legacy")
-    return json({ error: "sesi lama, taut ulang", blobVersion: generation }, 409);
+  if (cls.kind === "legacy") {
+    let legacyLink = null;
+    try {
+      const meta = JSON.parse(blob.metadata);
+      if (validSyncLinkId(meta?.linkId)) legacyLink = meta.linkId;
+    } catch {}
+    return json({ error: "sesi lama, taut ulang",
+      blobVersion: generation, linkId: legacyLink }, 409);
+  }
   if (cls.linkId !== b.linkId || blob.blob_version !== b.expectedVersion)
     return syncVersionConflict(generation);
   let counts;
   try {
     counts = syncPayloadCounts(JSON.parse(await decryptBlob(env, user, blob, cls)));
-  } catch { return err(410, "sesi tersimpan tidak terbaca, taut ulang"); }
-  if (counts.empty) return err(409, "sesi sudah kosong");
+  } catch {
+    return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
+      blobVersion: generation, linkId: cls.linkId }, 410);
+  }
+  if (counts.empty)
+    return json({ error: "sesi sudah kosong",
+      blobVersion: generation, linkId: cls.linkId }, 409);
   const token = randomToken(32);
   const expiresAt = nowSec() + EMPTY_INTENT_TTL_SEC;
-  await env.DB.prepare(
+  const inserted = await env.DB.prepare(
     "INSERT INTO sync_empty_intents(token_hash,user_id,link_id,expected_version,payload_hash,expires_at) " +
-    "VALUES(?,?,?,?,?,?)")
+    `SELECT ?,?,?,?,?,? WHERE ${SESSION_GUARD_SQL}`)
     .bind(await sha256Hex(token), user.id, b.linkId, b.expectedVersion,
-      b.payloadHash, expiresAt).run();
+      b.payloadHash, expiresAt, ...sessionGuardBinds(user)).run();
+  if (changesOf(inserted) !== 1) return err(401, "belum masuk");
   await audit(env, user.id, "sync_empty_intent", `v${b.expectedVersion}`);
   return json({ intentToken: token, expiresAt });
 }
@@ -1295,14 +1591,24 @@ async function syncGet(env, user) {
   // Generasi + tombstone dinilai di jalur baca juga: blob lama
   // yang muncul lagi sesudah unlink tidak disajikan.
   if (!blob || await syncBlobTombstoned(env, user.id, blob, generation)) {
+    const deadCls = blob ? classifySyncMetadata(blob.metadata) : null;
     return json({ error: "belum ada sesi tersimpan", exists: false,
       deletedAt: state?.deleted_at ?? null,
-      blobVersion: generation }, 404);
+      blobVersion: generation,
+      linkId: deadCls?.kind === "v2" ? deadCls.linkId : null }, 404);
   }
   const cls = classifySyncMetadata(blob.metadata);
-  if (cls.kind === "legacy")
+  if (cls.kind === "legacy") {
+    // linkId blob sendiri disertakan bila ada: recovery DELETE/
+    // PUT recoveryReplace tidak macet karena UUID lama hilang.
+    let legacyLinkId = null;
+    try {
+      const meta = JSON.parse(blob.metadata);
+      if (validSyncLinkId(meta?.linkId)) legacyLinkId = meta.linkId;
+    } catch {}
     return json({ error: "sesi lama tidak terbaca, taut ulang",
-      blobVersion: generation }, 410);
+      blobVersion: generation, linkId: legacyLinkId }, 410);
+  }
   if (!parseSyncEncryptionKey(env.SYNC_ENCRYPTION_KEY))
     return err(503, "sync belum tersedia");
   let payload;
@@ -1312,8 +1618,20 @@ async function syncGet(env, user) {
     // Secret berganti/rusak atau ciphertext/metadata diubah: sesi
     // tersimpan tidak terbaca, user taut ulang. Bukan 500.
     return json({ error: "sesi tersimpan tidak terbaca, taut ulang",
-      blobVersion: generation }, 410);
+      blobVersion: generation, linkId: cls.linkId }, 410);
   }
+  // Stamp entitlement/owner disegarkan saat GET: refund/
+  // aktivasi sesudah PUT terakhir tidak meninggalkan stamp
+  // Premium basi di payload yang dikembalikan.
+  try {
+    const parsed = stripClientEntitlement(JSON.parse(payload));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      parsed.ownerAccountId = user.id;
+      parsed.ownerEmailMasked = maskEmail(user.email);
+      parsed.premium = premiumStatus(await entitlement(env, user.id));
+      payload = JSON.stringify(parsed);
+    }
+  } catch {}
   return json({ exists: true, payload, linkId: cls.linkId,
     blobVersion: blob.blob_version, updatedAt: blob.updated_at });
 }
@@ -1322,11 +1640,14 @@ async function syncDelete(req, env, user) {
   if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))
     return err(429, "terlalu sering");
   const b = await bodyJson(req).catch(() => null);
-  if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
+  if (!(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) return reauthErr();
   // CAS wajib: perangkat basi tidak bisa menghapus save terbaru
-  // perangkat lain. Blob hidup v2 wajib {linkId, expectedVersion}
-  // persis; tanpa blob/legacy/tombstone cukup expectedVersion =
-  // generasi kini (linkId bila dikirim wajib cocok blob v2).
+  // perangkat lain. Blob hidup v2 terbaca wajib {linkId,
+  // expectedVersion} persis. Blob mati (tombstone/restore
+  // beda-link), legacy, atau rusak/tidak terdekripsi cukup
+  // expectedVersion = generasi kini + re-auth: linkId lama
+  // yang hilang/beda tidak membuat recovery macet permanen,
+  // generasi CAS tetap mengidentifikasi save persisnya.
   const expected = parseExpectedVersion(req, b);
   if (expected.error || expected.value === null)
     return err(400, "expectedVersion wajib");
@@ -1336,17 +1657,28 @@ async function syncDelete(req, env, user) {
   const state = await ensureSyncState(env, user.id);
   const generation = state?.generation ?? 0;
   const blob = await env.DB.prepare(
-    "SELECT metadata,blob_version FROM sync_blobs WHERE user_id=?")
+    "SELECT ciphertext,metadata,blob_version FROM sync_blobs WHERE user_id=?")
     .bind(user.id).first();
   const cls = blob ? classifySyncMetadata(blob.metadata) : null;
   const tombstoned = blob
     ? await syncBlobTombstoned(env, user.id, blob, generation) : false;
-  if (expected.value !== generation ||
-      (blob && !tombstoned && cls.kind === "v2" && linkId !== cls.linkId) ||
-      (blob && cls.kind === "v2" && linkId !== null && linkId !== cls.linkId)) {
-    await audit(env, user.id, "sync_delete_conflict", "cas");
-    return syncVersionConflict(generation);
+  let liveReadable = false;
+  if (blob && !tombstoned && cls.kind === "v2" &&
+      blob.blob_version === generation) {
+    try {
+      await decryptBlob(env, user, blob, cls);
+      liveReadable = true;
+    } catch { liveReadable = false; }
   }
+  if (expected.value !== generation ||
+      (liveReadable && linkId !== cls.linkId)) {
+    await audit(env, user.id, "sync_delete_conflict", "cas");
+    return json({ error: "versi sesi berubah", blobVersion: generation,
+      linkId: cls?.kind === "v2" ? cls.linkId : null }, 409);
+  }
+  // Blob mati/legacy/rusak: linkId kiriman diabaikan di batch,
+  // link blob sendiri yang masuk riwayat tombstone.
+  const batchLinkId = liveReadable ? linkId : null;
   const at = nowSec();
   const deleteVersion = blob ? blob.blob_version : expected.value;
   // Satu transaksi bersyarat CAS: link masuk riwayat tombstone,
@@ -1358,20 +1690,29 @@ async function syncDelete(req, env, user) {
       "SELECT user_id,json_extract(metadata,'$.linkId'),? FROM sync_blobs " +
       "WHERE user_id=? AND blob_version=? AND json_extract(metadata,'$.v')=2 " +
       "AND json_extract(metadata,'$.linkId') IS NOT NULL " +
-      "AND (? IS NULL OR json_extract(metadata,'$.linkId')=?)")
-      .bind(at, user.id, deleteVersion, linkId, linkId),
+      `AND (? IS NULL OR json_extract(metadata,'$.linkId')=?) AND ${SESSION_GUARD_SQL}`)
+      .bind(at, user.id, deleteVersion, batchLinkId, batchLinkId,
+        ...sessionGuardBinds(user)),
     env.DB.prepare(
       "DELETE FROM sync_blobs WHERE user_id=? AND blob_version=? AND " +
       "(? IS NULL OR json_extract(metadata,'$.v') IS NOT 2 OR " +
-      "json_extract(metadata,'$.linkId')=?)")
-      .bind(user.id, deleteVersion, linkId, linkId),
+      `json_extract(metadata,'$.linkId')=?) AND ${SESSION_GUARD_SQL}`)
+      .bind(user.id, deleteVersion, batchLinkId, batchLinkId,
+        ...sessionGuardBinds(user)),
     env.DB.prepare(
       "UPDATE sync_state SET generation=generation+1,deleted_at=? " +
       "WHERE user_id=? AND generation=? AND NOT EXISTS(" +
-      "SELECT 1 FROM sync_blobs WHERE user_id=?)")
-      .bind(at, user.id, expected.value, user.id),
+      `SELECT 1 FROM sync_blobs WHERE user_id=?) AND ${SESSION_GUARD_SQL}`)
+      .bind(at, user.id, expected.value, user.id,
+        ...sessionGuardBinds(user)),
     env.DB.prepare(
       "DELETE FROM sync_empty_intents WHERE user_id=? AND EXISTS(" +
+      "SELECT 1 FROM sync_state WHERE user_id=? AND generation=?)")
+      .bind(user.id, user.id, expected.value + 1),
+    // Fingerprint provenance ikut bersih sesudah DELETE sah:
+    // pewarisan basis ke akun lain tidak terblokir basi.
+    env.DB.prepare(
+      "DELETE FROM sync_fingerprints WHERE user_id=? AND EXISTS(" +
       "SELECT 1 FROM sync_state WHERE user_id=? AND generation=?)")
       .bind(user.id, user.id, expected.value + 1),
   ]);
@@ -1390,24 +1731,29 @@ async function syncDelete(req, env, user) {
 // order paid tersisa dengan CAS version: dua refund bersamaan
 // tidak bisa menulis entitlement basi yang menghidupkan Premium.
 async function adminRevoke(req, env) {
-  // Fail-closed: ADMIN_TOKEN hilang/lemah (<32 karakter) =
-  // refund manual tidak tersedia sama sekali (503), token lemah
-  // pilihan owner tidak bisa di-brute-force terdistribusi.
-  // Token kuat acak membuat bucket fail global tidak perlu
-  // (bucket global hanya jadi tuas DoS mengunci owner).
-  const adminToken = typeof env.ADMIN_TOKEN === "string"
-    ? env.ADMIN_TOKEN.trim() : "";
-  if (adminToken.length < 32)
-    return err(503, "admin belum dikonfigurasi");
-  // Bucket attempt atomik per IP (satu pernyataan, tanpa TOCTOU
-  // cek-lalu-increment): maks 60 percobaan/jam/IP.
+  // Fail-closed + tanpa oracle konfigurasi: ADMIN_TOKEN
+  // hilang/lemah entropi (bukan sekadar <32 karakter: pola
+  // berulang 32 karakter ditolak adminTokenStrong) menjawab
+  // 401 "ditolak" yang sama persis dengan token salah; sebab
+  // persis hanya di audit server. Bucket attempt dinilai
+  // SEBELUM cek konfigurasi supaya probing konfigurasi ikut
+  // terhitung. Token kuat acak membuat bucket fail global
+  // tidak perlu (bucket global = tuas DoS mengunci owner).
   const ip = clientIp(req);
   if (!(await rateLimit(env, `admin-attempt:${ip}`, 60)))
     return err(429, "terlalu sering");
+  const adminToken = typeof env.ADMIN_TOKEN === "string"
+    ? env.ADMIN_TOKEN.trim() : "";
   const givenHash = await sha256Hex(req.headers.get("x-admin-token") ?? "");
   const expectedHash = await sha256Hex(adminToken);
-  if (!timingSafeEqual(givenHash, expectedHash))
+  const tokenOk = adminTokenStrong(adminToken) &&
+    timingSafeEqual(givenHash, expectedHash);
+  if (!tokenOk) {
+    await audit(env, null, "admin_reject",
+      adminTokenStrong(adminToken) ? "token-salah" : "token-lemah-atau-hilang")
+      .catch(() => {});
     return err(401, "ditolak");
+  }
   if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
   const b = await bodyJson(req);
   if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
@@ -1418,11 +1764,20 @@ async function adminRevoke(req, env) {
   // di-refund manual di Lynk: tandai refunded, entitlement utuh.
   if (order.status === "expired" ||
       (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
-    await env.DB.prepare(
+    const marked = await env.DB.prepare(
       "UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
       .bind(order.id).run();
-    await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
-    return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
+    if (changesOf(marked) === 1) {
+      await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
+      return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
+    }
+    // Kalah race webhook: order kini paid, refund wajib lewat
+    // jalur entitlement di bawah, bukan dilaporkan noEntitlement.
+    const nowOrder = await env.DB.prepare(
+      "SELECT * FROM orders WHERE id=?").bind(order.id).first();
+    if (!nowOrder || nowOrder.status !== "paid")
+      return json({ ok: true, alreadyRefunded: true, noEntitlement: true });
+    order.status = "paid";
   }
   if (order.status !== "paid" && order.status !== "refunded")
     return err(409, "order belum paid");
@@ -1436,11 +1791,18 @@ async function adminRevoke(req, env) {
   const reason = String(b?.reason ?? "refund").slice(0, 100);
   let next = null;
   for (let attempt = 0; attempt < 5; attempt++) {
+    // Urutan baca menentukan race refund vs webhook sah:
+    // versi entitlement dibaca DULU, daftar order paid sesudah.
+    // Webhook yang mendarat sesudah daftar dibaca menaikkan
+    // version, jadi CAS di bawah gagal dan loop mengulang
+    // dengan order baru ikut terhitung. Urutan lama (order
+    // dulu, versi kemudian) membiarkan CAS sukses menulis
+    // entitlement basi tanpa pembayaran sah yang baru masuk.
+    const current = await entitlement(env, order.user_id);
     const paidOrders = await env.DB.prepare(
       "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
       "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
     next = recomputeEntitlement(paidOrders.results ?? paidOrders);
-    const current = await entitlement(env, order.user_id);
     const at = nowSec();
     let res;
     if (!current) {
@@ -1490,6 +1852,12 @@ async function retentionCleanup(env) {
     env.DB.prepare(
       "DELETE FROM sync_empty_intents WHERE expires_at<? OR (used_at IS NOT NULL AND used_at<?)")
       .bind(at - 86400, at - 86400),
+    // Fingerprint tanpa save berisi hidup = basi, bersihkan.
+    env.DB.prepare(
+      "DELETE FROM sync_fingerprints WHERE NOT EXISTS(" +
+      "SELECT 1 FROM sync_blobs sb JOIN users u ON u.id=sb.user_id " +
+      "WHERE sb.user_id=sync_fingerprints.user_id " +
+      "AND u.deleted_at IS NULL AND COALESCE(sb.empty,0)=0)"),
   ]);
   return true;
 }
@@ -1508,9 +1876,9 @@ async function handle(req, env, ctx = null) {
       if (req.method === "OPTIONS") return corsPreflight(req);
       await ensureSchema(env);
       if (path === "/health")
-        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
+        return json({ ok: true, service: "nodvane-account", deployed: true });
       if (req.method === "GET" && path === "/auth/config")
-        return json(authConfig(env), 200, NO_STORE);
+        return json(authConfig(env));
       if (req.method === "POST" && path === "/auth/register") return await register(req, env, ctx);
       if (req.method === "POST" && path === "/auth/login") return await login(req, env);
       if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
@@ -1593,9 +1961,10 @@ async function handle(req, env, ctx = null) {
       const user = await requireUser(req, env);
       if (!user) return err(401, "belum masuk");
       if (req.method === "GET" && path === "/me")
-        return json(mePayload(user, await entitlement(env, user.id)));
+        return json(await mePayload(env, user, await entitlement(env, user.id)));
       if (req.method === "POST" && path === "/auth/logout") {
-        await env.DB.prepare("UPDATE sessions SET revoked_at=? WHERE token_hash=?")
+        await env.DB.prepare(
+          "UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL")
           .bind(nowSec(), user._token_hash).run();
         return json({ ok: true });
       }
@@ -1621,8 +1990,8 @@ async function handle(req, env, ctx = null) {
           if (last?.result === "rejected") finalReason = "payment_rejected";
         }
         return json({ orderId: order.id, plan: order.plan, priceIdr: order.price_idr,
-          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
-          200, NO_STORE);
+          status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null }
+          );
       }
       if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
       if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
@@ -1634,20 +2003,36 @@ async function handle(req, env, ctx = null) {
         if (!(await rateLimit(env, `account-delete:${user.id}`, 5)))
           return err(429, "terlalu sering");
         const b = await bodyJson(req).catch(() => null);
-        if (!(await requireRecentAuth(env, user, b?.password))) return reauthErr();
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM sync_state WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM sync_link_history WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM sync_empty_intents WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM sync_tombstones WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM email_tokens WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
-          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
-            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
+        if (!(await requireRecentAuth(env, user, b?.password, googleFromBody(b)))) return reauthErr();
+        // Tiap pernyataan terikat sesi+epoch: reset yang
+        // mendarat di tengah request menghapus akun ini tidak
+        // boleh diselesaikan sesi yang sudah dicabut. Sesi
+        // dihapus terakhir, hanya bila akun benar terhapus di
+        // batch ini (sesi login baru sesudah reset selamat).
+        const guardedDelete = (table) => env.DB.prepare(
+          `DELETE FROM ${table} WHERE user_id=? AND ${SESSION_GUARD_SQL}`)
+          .bind(user.id, ...sessionGuardBinds(user));
+        const results = await env.DB.batch([
+          guardedDelete("sync_blobs"),
+          guardedDelete("sync_state"),
+          guardedDelete("sync_link_history"),
+          guardedDelete("sync_empty_intents"),
+          guardedDelete("sync_fingerprints"),
+          guardedDelete("sync_tombstones"),
+          guardedDelete("email_tokens"),
+          guardedDelete("identities"),
+          guardedDelete("entitlements"),
+          env.DB.prepare(
+            "UPDATE users SET deleted_at=?,password_hash=NULL,email=?," +
+            `email_inbox=NULL WHERE id=? AND deleted_at IS NULL AND ${SESSION_GUARD_SQL}`)
+            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id,
+              ...sessionGuardBinds(user)),
+          env.DB.prepare(
+            "DELETE FROM sessions WHERE user_id=? AND EXISTS(" +
+            "SELECT 1 FROM users WHERE id=? AND deleted_at IS NOT NULL)")
+            .bind(user.id, user.id),
         ]);
+        if (changesOf(results?.[9]) !== 1) return err(401, "belum masuk");
         await audit(env, user.id, "account_deleted");
         return json({ ok: true });
       }

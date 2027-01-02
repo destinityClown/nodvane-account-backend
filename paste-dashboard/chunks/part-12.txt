@@ -1,99 +1,99 @@
-      "ORDER BY created_at DESC LIMIT 1").bind(user.id, plan.id).first();
-    if (!winner) throw new HttpError(500, "checkout gagal");
-    return json({ orderId: winner.id, plan: plan.id, priceIdr: winner.price_idr,
-      checkoutUrl: checkoutUrl(winner.id), reused: true });
+    await issueEmailToken(env, existing, "verify", ctx);
+    return json({ ok: true, emailDelivery: "queued" }, 202);
   }
-  await audit(env, user.id, "checkout_create", plan.id);
-  return json({ orderId, plan: plan.id, priceIdr: plan.priceIdr,
-    checkoutUrl: checkoutUrl(orderId) });
+  // Jawaban sama untuk email terverifikasi: jangan jadi oracle akun.
+  return json({ ok: true, emailDelivery: "queued" }, 202);
 }
 
-// Body webhook dibaca longgar: JSON, form-urlencoded, atau kosong,
-// tetap dengan cap streaming. Ping Test URL Lynk tidak membawa
-// signature; ping dikenali dari event test ATAU ketiadaan total
-// field pembayaran + signature, dan tidak mengubah apa pun.
-// Event pembayaran wajib signature v2 (HMAC raw body); v1 mati.
-async function webhookBody(req) {
-  const text = await readBodyCapped(req, WEBHOOK_BODY_MAX_BYTES);
-  const meta = { bodyChars: text.length, parse: "empty" };
-  if (!text.trim()) return { body: {}, meta, raw: text };
-  try {
-    const v = JSON.parse(text);
-    meta.parse = v && typeof v === "object" ? "json" : "json-nonobject";
-    return { body: v && typeof v === "object" ? v : {}, meta, raw: text };
-  } catch {
-    meta.parse = "form";
-    return { body: Object.fromEntries(new URLSearchParams(text)), meta, raw: text };
-  }
-}
-const LYNK_TEST_EVENTS = new Set(
-  ["test_event", "test", "ping", "test.ping", "webhook.test", "webhook_test"]);
-
-// Diagnostik webhook: bentuk payload saja (nama field/tipe/panjang,
-// kehadiran field, panjang signature) — nilai payload, email,
-// token, dan signature tidak pernah dicatat. Audit D1 disampling
-// 30/jam supaya endpoint publik tidak mengisi DB; ping tidak
-// dicatat. Kegagalan pencatatan tidak menggagalkan webhook.
-async function logWebhookDiag(env, diag) {
-  if (diag.outcome === "test") return;
-  try { console.log(JSON.stringify({ tag: "lynk_webhook_diag", ...diag })); } catch {}
-  try {
-    if (await rateLimit(env, "lynk-diag", 30))
-      await env.DB.prepare(
-        "INSERT INTO audit_log(user_id,action,detail,created_at) VALUES(NULL,?,?,?)"
-      ).bind("lynk_webhook_diag", JSON.stringify(diag).slice(0, 1800), nowSec()).run();
-  } catch {}
-}
-
-async function lynkWebhook(req, env) {
+async function login(req, env) {
+  const b = await bodyJson(req);
+  const email = normalizeEmail(b?.email);
+  if (!email || typeof b?.password !== "string" || b.password.length > PASSWORD_MAX_LENGTH)
+    return err(400, "tidak valid");
   const ip = clientIp(req);
-  // Tanpa bucket global: flood pihak ketiga tidak boleh membuat
-  // webhook Lynk sah kena 429. Per-IP tetap membatasi banjir.
-  if (!(await rateLimits(env, [[`webhook-ip:${ip}`, 3000]])))
+  // Anti-lockout: batas ketat per email+IP dan per IP (/64 untuk
+  // IPv6). Bucket per email saja DICABUT (0.8.57): penyerang
+  // terdistribusi mengisinya 100/jam lalu korban terkunci dari
+  // IP-nya sendiri walau password benar. Sisa risiko jujur:
+  // tebakan terdistribusi banyak IP hanya dibatasi per IP +
+  // PBKDF2; tidak ada bucket yang mengunci korban.
+  if (!(await rateLimits(env, [
+    [`login:${email}:${ip}`, 10], [`login-ip:${ip}`, 100]])))
     return err(429, "terlalu sering");
-  const { body, meta, raw } = await webhookBody(req);
-  const p = parseLynkWebhook(body);
-  const givenV2 = (req.headers.get("x-lynk-signature-v2") ?? "").trim();
-  const timestamp = (req.headers.get("x-lynk-timestamp") ?? "").trim();
-  const diag = {
-    method: req.method,
-    contentType: (req.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80) || null,
-    headerNames: [...req.headers.keys()].map((h) => h.toLowerCase()).sort().slice(0, 32),
-    ...meta,
-    event: safeEventName(p.event),
-    fields: {
-      messageId: p.messageId == null ? null : typeof p.messageId,
-      refId: p.refId == null ? null : typeof p.refId,
-      grandTotal: p.grandTotal == null ? null : typeof p.grandTotal,
-      blockId: p.blockId != null, orderToken: p.orderToken != null,
-      customerPay: p.customerPay == null ? null : typeof p.customerPay,
-    },
-    signatureV2Present: !!givenV2, signatureV2Length: givenV2.length,
-    timestampPresent: !!timestamp,
-    merchantConfigured: !!env.LYNK_MERCHANT_KEY,
-    shape: payloadShape(body).slice(0, 1200),
+  const user = await env.DB.prepare(
+    "SELECT * FROM users WHERE email=? AND deleted_at IS NULL").bind(email).first();
+  // PBKDF2 selalu jalan, termasuk email tak dikenal / akun Google
+  // saja: status + waktu tidak membedakan keberadaan akun.
+  const ok = await verifyPassword(b.password, user?.password_hash ?? DUMMY_PASSWORD_HASH);
+  if (!user?.password_hash || !ok) return err(401, "email atau password salah");
+  if (!user.email_verified_at) return err(403, "email belum diverifikasi");
+  const token = await createSession(env, user.id, user.auth_epoch ?? 0);
+  if (!token) return err(401, "email atau password salah");
+  await audit(env, user.id, "login_email");
+  return json({ token, ...(await mePayload(env, user, await entitlement(env, user.id))) });
+}
+
+// Verifikasi ID token Google RS256 terhadap JWKS Google. aud wajib
+// GOOGLE_CLIENT_ID owner; tanpa itu endpoint tertutup.
+let jwksCache = { clientId: null, at: 0, keys: [] };
+let jwksUnknownKidRefreshAt = 0;
+// Verifikasi ID token Google bersama login + re-auth
+// destruktif: klaim, JWKS/rotasi kid, tanda tangan RS256, dan
+// konsumsi sekali pakai (replay) persis sama di kedua jalur.
+// {ok:true,payload} atau {ok:false,status,code}.
+async function verifyGoogleIdToken(env, idToken, nonce = null) {
+  const fail = (status, code) => ({ ok: false, status, code });
+  if (typeof idToken !== "string" || idToken.length > 8192)
+    return fail(400, "token tidak valid");
+  const parts = idToken.split(".");
+  if (parts.length !== 3 || parts.some((p) => !p)) return fail(400, "token tidak valid");
+  const dec = (s) => JSON.parse(new TextDecoder().decode(base64UrlDecode(s)));
+  let header, payload;
+  try { header = dec(parts[0]); payload = dec(parts[1]); } catch { return fail(400, "token tidak valid"); }
+  if (!validateGoogleClaims(header, payload, env.GOOGLE_CLIENT_ID, nowSec(), nonce ?? null))
+    return fail(401, "token ditolak");
+  // kid tak dikenal pada cache segar = kemungkinan rotasi kunci:
+  // refresh JWKS sekali, lalu cooldown 5 menit untuk kid asing
+  // berikutnya supaya kid acak tidak memicu fetch berulang.
+  const fetchJwks = async () => {
+    try {
+      const r = await fetchWithTimeout(env, "https://www.googleapis.com/oauth2/v3/certs");
+      if (!r.ok) return false;
+      const data = await r.json();
+      if (!Array.isArray(data?.keys)) return false;
+      jwksCache = { clientId: env.GOOGLE_CLIENT_ID, at: Date.now(), keys: data.keys.slice(0, 32) };
+      return true;
+    } catch { return false; }
   };
-  const reply = async (outcome, response) => {
-    await logWebhookDiag(env, { outcome, status: response.status, ...diag });
-    return response;
-  };
-  const isPayment = typeof p.event === "string" && p.event.startsWith("payment.");
-  const hasPaymentFields = p.messageId != null || p.refId != null || p.grandTotal != null;
-  if (LYNK_TEST_EVENTS.has(p.event) || (!isPayment && !hasPaymentFields && !givenV2))
-    return reply("test", json({ ok: true, test: true }));
-  if (!env.LYNK_MERCHANT_KEY)
-    return reply("not_configured", err(501, "webhook belum dikonfigurasi"));
-  const idOk = (v) => (typeof v === "string" || typeof v === "number") &&
-    String(v).length >= 1 && String(v).length <= 128;
-  if (!idOk(p.messageId) || !idOk(p.refId) || p.grandTotal == null)
-    return reply("missing_fields", err(400, "field webhook kurang"));
-  // Hanya v2: HMAC timestamp+newline+raw body, toleransi 5 menit.
-  // Delivery tanpa header v2 (termasuk signature v1 lama) ditolak.
-  if (!givenV2 || !timestamp ||
-      !(await verifyLynkSignatureV2(timestamp, raw, givenV2, env.LYNK_MERCHANT_KEY)))
-    return reply("bad_signature_v2", err(401, "tanda tangan tidak valid"));
-  diag.signatureVersion = "v2";
-  // Sample Test URL: payment.received bertanda TEST, signed seperti
-  // asli. Jawab 200 sesudah signature lolos, jangan fulfil.
-  if (p.messageTitle === "TEST Webhook POST")
-    return reply("test_signed", json({ ok: true, test: true }));
+  if (jwksCache.clientId !== env.GOOGLE_CLIENT_ID) {
+    jwksCache = { clientId: env.GOOGLE_CLIENT_ID, at: 0, keys: [] };
+    jwksUnknownKidRefreshAt = 0;
+  }
+  let refreshed = false;
+  if (Date.now() - jwksCache.at > 3600e3) {
+    if (!(await fetchJwks())) return fail(502, "jwks google gagal");
+    refreshed = true;
+  }
+  let jwk = jwksCache.keys.find((k) => k?.kid === header.kid);
+  if (!jwk && !refreshed) {
+    if (Date.now() - jwksUnknownKidRefreshAt < 300e3)
+      return fail(401, "kunci google tidak dikenal");
+    jwksUnknownKidRefreshAt = Date.now();
+    if (!(await fetchJwks())) return fail(502, "jwks google gagal");
+    jwk = jwksCache.keys.find((k) => k?.kid === header.kid);
+  }
+  if (!jwk) return fail(401, "kunci google tidak dikenal");
+  let ok = false;
+  try {
+    const key = await crypto.subtle.importKey("jwk", jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key,
+      base64UrlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  } catch { return fail(401, "tanda tangan google tidak valid"); }
+  if (!ok) return fail(401, "tanda tangan google tidak valid");
+  // ID token sekali pakai: token bocor yang sudah dipakai sah
+  // tidak bisa di-replay sampai exp.
+  try {
+    await env.DB.prepare(
+      "INSERT INTO google_token_replays(token_hash,expires_at) VALUES(?,?)"
+    ).bind(await sha256Hex(idToken), payload.exp).run();

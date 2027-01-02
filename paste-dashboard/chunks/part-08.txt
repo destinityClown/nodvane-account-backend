@@ -1,100 +1,90 @@
-  ).bind(await sha256Hex(token), userId, at, at + SESSION_DAYS * 86400,
-    at, at, authEpoch ?? 0, userId, authEpoch ?? 0).run();
-  return changesOf(res) === 1 ? token : null;
-}
-async function requireUser(req, env) {
-  const auth = req.headers.get("authorization") ?? "";
-  if (!auth.startsWith("Bearer ")) return null;
-  const at = nowSec();
-  const row = await env.DB.prepare(
-    "SELECT u.*,s.token_hash AS _token_hash,s.auth_at AS _auth_at," +
-    "s.last_seen_at AS _last_seen,s.created_at AS _session_created " +
-    "FROM sessions s JOIN users u ON u.id=s.user_id " +
-    "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? " +
-    "AND COALESCE(s.last_seen_at,s.created_at)>? AND u.deleted_at IS NULL " +
-    "AND COALESCE(s.auth_epoch,0)=COALESCE(u.auth_epoch,0)"
-  ).bind(await sha256Hex(auth.slice(7)), at, at - SESSION_IDLE_DAYS * 86400).first();
-  if (!row) return null;
-  // Sentuh last_seen maks sekali per jam: idle timeout nyata
-  // tanpa write amplification tiap request.
-  if (!row._last_seen || row._last_seen < at - 3600) {
-    await env.DB.prepare("UPDATE sessions SET last_seen_at=? WHERE token_hash=?")
-      .bind(at, row._token_hash).run().catch(() => {});
-    row._last_seen = at;
+        // (hash saja) per pemilik save berisi.
+        "CREATE TABLE IF NOT EXISTS sync_fingerprints(fingerprint TEXT PRIMARY KEY,user_id TEXT NOT NULL,updated_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_sync_fingerprints_user ON sync_fingerprints(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_payment_events_order ON payment_events(order_id,received_at)",
+        "CREATE INDEX IF NOT EXISTS idx_email_tokens_user ON email_tokens(user_id,purpose)",
+        "CREATE INDEX IF NOT EXISTS idx_email_tokens_expires ON email_tokens(expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status,created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_empty_intents_user ON sync_empty_intents(user_id,expires_at)",
+      ];
+      for (const sql of ddl) await env.DB.prepare(sql).run();
+      // Indeks unik satu pending per user+plan: best-effort, DB
+      // lama yang sudah punya pending ganda tidak boleh membuat
+      // semua request 500; checkout tetap memakai ulang pending.
+      try { await env.DB.prepare(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_one_pending " +
+        "ON orders(user_id,plan) WHERE status='pending'").run(); } catch {}
+      // ALTER ADD COLUMN tidak idempoten di SQLite: kolom yang
+      // sudah ada melempar, itu satu-satunya kegagalan yang ditelan.
+      for (const sql of [
+        "ALTER TABLE sessions ADD COLUMN auth_at INTEGER",
+        "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER",
+        "ALTER TABLE email_tokens ADD COLUMN created_at INTEGER",
+        "ALTER TABLE entitlements ADD COLUMN version INTEGER NOT NULL DEFAULT 0",
+        // 0.8.56: epoch autentikasi (race login-vs-reset), token
+        // transisi webhook (duplicate konkuren), penanda save
+        // kosong (klaim basis tidak diblokir save kosong).
+        "ALTER TABLE users ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE orders ADD COLUMN fulfil_token TEXT",
+        "ALTER TABLE sync_blobs ADD COLUMN empty INTEGER NOT NULL DEFAULT 0",
+        // 0.8.57: inbox ternormalisasi (alias plus/titik Gmail)
+        // untuk klaim basis: alias pemilik tidak meloloskan klaim.
+        "ALTER TABLE users ADD COLUMN email_inbox TEXT",
+      ]) { try { await env.DB.prepare(sql).run(); } catch {} }
+      // Backfill penanda kosong dari metadata aad:3 server-stamped
+      // (empty=true persis; profil-saja lama tidak ditebak karena
+      // cookie tidak tercatat di metadata lama).
+      try { await env.DB.prepare(
+        "UPDATE sync_blobs SET empty=1 WHERE empty=0 " +
+        "AND json_valid(metadata) AND json_extract(metadata,'$.aad')=3 " +
+        "AND json_extract(metadata,'$.empty')=1").run(); } catch {}
+      // Backfill email_inbox baris lama (JS: normalisasi alias
+      // tidak bisa dinyatakan persis di SQL). Sekali per baris;
+      // baris baru menulisnya saat INSERT.
+      try {
+        for (let page = 0; page < 20; page++) {
+          const rows = await env.DB.prepare(
+            "SELECT id,email FROM users WHERE email_inbox IS NULL " +
+            "AND deleted_at IS NULL LIMIT 5000").all();
+          const list = rows.results ?? rows;
+          for (const row of list) {
+            await env.DB.prepare(
+              "UPDATE users SET email_inbox=? WHERE id=? AND email_inbox IS NULL")
+              .bind(normalizeEmailForRateLimit(row.email) ?? row.email, row.id)
+              .run();
+          }
+          if (list.length < 5000) break;
+        }
+      } catch {}
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT OR IGNORE INTO sync_state(user_id,generation,deleted_at) " +
+          "SELECT id,COALESCE((SELECT blob_version FROM sync_blobs WHERE user_id=users.id),0)," +
+          "(SELECT deleted_at FROM sync_tombstones WHERE user_id=users.id) FROM users"),
+        env.DB.prepare(
+          "INSERT OR IGNORE INTO sync_link_history(user_id,link_id,deleted_at) " +
+          "SELECT user_id,link_id,deleted_at FROM sync_tombstones WHERE link_id IS NOT NULL"),
+      ]);
+    })();
+    schemaReadyPromise = pending;
+    pending.catch(() => { schemaReadyPromise = null; });
   }
-  return row;
-}
-// Aksi destruktif wajib autentikasi segar: login dalam 30 menit
-// terakhir, atau password akun ini dikirim ulang di body.
-async function requireRecentAuth(env, user, password) {
-  const at = nowSec();
-  if (user._auth_at && at - user._auth_at <= REAUTH_WINDOW_SEC) return true;
-  if (typeof password === "string" && password.length <= PASSWORD_MAX_LENGTH &&
-      user.password_hash && await verifyPassword(password, user.password_hash)) {
-    await env.DB.prepare("UPDATE sessions SET auth_at=?,last_seen_at=? WHERE token_hash=?")
-      .bind(at, at, user._token_hash).run();
-    user._auth_at = at;
-    return true;
-  }
-  return false;
-}
-async function entitlement(env, userId) {
-  return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
-}
-function mePayload(user, ent) {
-  return { accountId: user.id, email: user.email, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
-    ...premiumStatus(ent) };
+  return pending;
 }
 
-// Email transaksional: Resend (domain terverifikasi) atau Brevo
-// (single sender terverifikasi, tanpa domain sendiri). Token
-// hanya pernah keluar lewat email pemilik mailbox; tidak ada
-// jalur respons yang membocorkannya.
-function parseMailFrom(value) {
-  const m = /^\s*(.*?)\s*<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/.exec(value ?? "");
-  if (m) return { name: m[1] || "Nodvane", email: m[2] };
-  const bare = String(value ?? "").trim();
-  return /^[^<>\s]+@[^<>\s]+$/.test(bare) ? { name: "Nodvane", email: bare } : null;
-}
-async function sendEmailToken(env, email, purpose, token) {
-  if (!env.MAIL_FROM || (!env.RESEND_API_KEY && !env.BREVO_API_KEY)) return null;
-  const subject = purpose === "verify" ? "Verifikasi email Nodvane" : "Reset password Nodvane";
-  const text = `Kode Nodvane: ${token}\nBerlaku 1 jam. Abaikan bila bukan kamu.`;
+// Body dibaca streaming dengan cap: byte ke-(max+1) membatalkan
+// bacaan, body raksasa tidak pernah tertampung penuh di memori.
+async function readBodyCapped(req, maxBytes) {
+  const declared = Number(req.headers.get("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes)
+    throw new HttpError(413, "body terlalu besar");
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks = [];
+  let total = 0;
   try {
-    if (env.BREVO_API_KEY) {
-      const sender = parseMailFrom(env.MAIL_FROM);
-      if (!sender) return { failed: true };
-      const res = await fetchWithTimeout(env, "https://api.brevo.com/v3/smtp/email", {
-        method: "POST",
-        headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json",
-          accept: "application/json" },
-        body: JSON.stringify({ sender, to: [{ email }], subject, textContent: text }),
-      });
-      return res.ok ? {} : { failed: true };
-    }
-    const res = await fetchWithTimeout(env, "https://api.resend.com/emails", {
-      method: "POST",
-      headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject, text }),
-    });
-    return res.ok ? {} : { failed: true };
-  } catch { return { failed: true }; }
-}
-async function issueEmailToken(env, user, purpose, ctx = null) {
-  const at = nowSec();
-  const token = randomToken(24);
-  const tokenHash = await sha256Hex(token);
-  // Klaim slot cooldown atomik satu pernyataan: INSERT hanya
-  // bila tidak ada token segar yang masih hidup. Burst konkuren
-  // tidak bisa sama-sama lolos cek-lalu-tulis lalu saling
-  // membatalkan kode di mailbox pemilik; hanya satu yang menang,
-  // sisanya throttled tanpa menyentuh token pemenang.
-  const claimed = await env.DB.prepare(
-    "INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at,created_at) " +
-    "SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM email_tokens " +
-    "WHERE user_id=? AND purpose=? AND used_at IS NULL AND expires_at>? " +
-    "AND COALESCE(created_at,0)>?)"
-  ).bind(tokenHash, user.id, purpose, at + EMAIL_TOKEN_TTL_SEC, at,
-    user.id, purpose, at, at - EMAIL_TOKEN_REISSUE_COOLDOWN_SEC).run();
-  if (changesOf(claimed) !== 1) return { throttled: true };
-  // Gabungan register+reset: maks 5 email token per inbox per
+    for (;;) {

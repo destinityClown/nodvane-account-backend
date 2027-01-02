@@ -5,7 +5,7 @@ export const PLANS = {
   monthly: { id: "monthly", priceIdr: 9000, durationDays: 30 },
   permanent: { id: "permanent", priceIdr: 49000, durationDays: null },
 };
-export const OFFLINE_GRACE_DAYS = 7;
+const OFFLINE_GRACE_DAYS = 7;
 // Sync sesi otomatis v2 (keputusan Limes 1 Jan 2027): tanpa tombol,
 // tanpa passphrase. Payload JSON sesi maks ~384 KiB; server
 // mengenkripsi AES-256-GCM dengan secret SYNC_ENCRYPTION_KEY.
@@ -29,7 +29,7 @@ export function randomToken(bytes = 32) {
   const b = crypto.getRandomValues(new Uint8Array(bytes));
   return base64UrlEncode(b);
 }
-export function base64UrlEncode(bytes) {
+function base64UrlEncode(bytes) {
   let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -168,7 +168,7 @@ export function orderStatusReason(order, at = nowSec()) {
 // lowercase hex HMAC-SHA256(key=MerchantKey,
 //   message=X-Lynk-Timestamp + "\n" + raw_body_persis).
 // Timestamp unix detik, toleransi 5 menit anti-replay.
-export const LYNK_TIMESTAMP_TOLERANCE_SEC = 300;
+const LYNK_TIMESTAMP_TOLERANCE_SEC = 300;
 export async function lynkSignatureV2(timestamp, rawBody, merchantKey) {
   const key = await crypto.subtle.importKey(
     "raw", enc.encode(String(merchantKey)),
@@ -286,10 +286,29 @@ export function safeEventName(v) {
 // linkId bukan rahasia, tapi format lemah/tertebak ditolak:
 // UUID kanonis (yang dibuat aplikasi) atau token base64url
 // minimal 32 karakter.
-export const SYNC_LINK_ID_RE =
+const SYNC_LINK_ID_RE =
   /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9_-]{32,128})$/;
 export function validSyncLinkId(v) {
   return typeof v === "string" && SYNC_LINK_ID_RE.test(v);
+}
+// Bermakna rekursif: junk bersarang ({a:{b:{}}}, [[]], " ",
+// 0, false) BUKAN isi. Definisi dangkal lama menghitung
+// {accounts:[{junk:{junk:{}}}]} sebagai sesi berisi, sehingga
+// PUT junk melewati gerbang intent pengosongan dan menimpa
+// save berisi tanpa re-auth. Kedalaman dibatasi: payload JSON
+// dari JSON.parse tidak siklik, cap 32 cukup untuk sesi nyata
+// dan menolak struktur absurd sebagai kosong (fail-closed ke
+// gerbang destruktif, bukan ke penerimaan).
+export function meaningfulDeep(v, depth = 0) {
+  if (v === null || v === undefined || v === false) return false;
+  if (typeof v === "string") return v.trim() !== "";
+  if (typeof v === "number") return Number.isFinite(v) && v !== 0;
+  if (typeof v === "boolean") return v;
+  if (depth >= 32) return false;
+  if (Array.isArray(v)) return v.some((x) => meaningfulDeep(x, depth + 1));
+  if (typeof v === "object")
+    return Object.values(v).some((x) => meaningfulDeep(x, depth + 1));
+  return false;
 }
 // Payload wajib string JSON objek (bukan array/skalar/kosong).
 // Mengembalikan pesan error, atau null bila valid. Ukuran dicek
@@ -309,11 +328,7 @@ export function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMa
   const validElement = (v) =>
     (typeof v === "string" && v.trim() !== "") ||
     (v !== null && typeof v === "object" && !Array.isArray(v) &&
-      Object.values(v).some((x) => x !== null && x !== undefined &&
-        x !== "" && x !== false &&
-        !(Array.isArray(x) && x.length === 0) &&
-        !(x !== null && typeof x === "object" && !Array.isArray(x) &&
-          Object.keys(x).length === 0)));
+      meaningfulDeep(v));
   if (!parsed.accounts.every(validElement)) return "payload sesi tidak valid";
   if (parsed.externalAgents !== undefined &&
       !parsed.externalAgents.every(validElement))
@@ -346,15 +361,14 @@ export function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMa
     return "payload bukan milik akun ini";
   return null;
 }
-const meaningful = (v) => {
-  if (v === null || v === undefined || v === "" || v === false) return false;
-  if (Array.isArray(v)) return v.length > 0;
-  if (typeof v === "object") return Object.keys(v).length > 0;
-  return true;
-};
+const meaningful = meaningfulDeep;
+// premium/entitlement adalah stamp server (lihat syncPut):
+// kunci klien dengan nama itu dibuang sebelum simpan dan tidak
+// pernah membuat payload kosong terlihat berisi.
 const SYNC_KNOWN_KEYS = new Set(["schemaVersion", "exportedAtMs", "sourcePlatform",
   "accounts", "externalAgents", "accountCookies", "profile", "profileReset",
-  "ownerAccountId", "ownerEmailMasked"]);
+  "ownerAccountId", "ownerEmailMasked", "premium", "entitlement",
+  "isPremium"]);
 // "Kosong" ketat untuk gerbang destruktif: tidak ada sesi Muse
 // bermakna, agent eksternal bermakna, cookie bermakna, atau
 // kunci tak dikenal berisi. Elemen [null]/[{}]/[""] tidak
@@ -362,12 +376,7 @@ const SYNC_KNOWN_KEYS = new Set(["schemaVersion", "exportedAtMs", "sourcePlatfor
 // kosong: menimpa save berisi dengan profil saja menghapus sesi
 // tersimpan, jadi wajib intent+re-auth sama seperti set kosong.
 // Profil tetap dilaporkan (hasProfile) untuk metadata/AAD.
-const meaningfulElement = (v) => {
-  if (typeof v === "string") return v.trim() !== "";
-  if (v !== null && typeof v === "object" && !Array.isArray(v))
-    return Object.values(v).some(meaningful);
-  return meaningful(v); // angka/true warisan: konservatif berisi
-};
+const meaningfulElement = (v) => meaningfulDeep(v);
 export function syncPayloadCounts(parsed) {
   const profile = parsed?.profile && typeof parsed.profile === "object" &&
     !Array.isArray(parsed.profile) ? parsed.profile : {};
@@ -504,4 +513,141 @@ export function validateGoogleClaims(header, payload, clientId, at = nowSec(), n
       (!tokenNonce || !givenNonce || !timingSafeEqual(tokenNonce, givenNonce)))
     return false;
   return true;
+}
+
+// --- Provenance sesi: nilai identitas untuk fingerprint ---
+// Stamp owner bisa dicopot penyerang yang memegang payload;
+// identitas sesi Muse di dalam payload tidak bisa dicopot
+// tanpa membuang sesinya sendiri. Server meng-hash nilai ini
+// (sync_fingerprints) dan menolak PUT akun lain yang membawa
+// identitas yang masih tersimpan berisi milik akun pertama,
+// dideklarasikan klaimnya atau tidak. Hanya field identitas
+// berentropi cukup (uuid/id/accountId/userId, >=8 karakter;
+// email sengaja TIDAK dipakai: mudah ditebak = oracle) dan
+// kunci accountCookies. Elemen string / tanpa field identitas
+// memakai hash elemen utuh kanonis: salinan persis tertangkap,
+// salinan yang diubah isinya tidak (batas jujur).
+const FINGERPRINT_ID_KEYS = ["uuid", "id", "accountId", "userId",
+  "account_id", "user_id"];
+function canonicalJson(v, depth = 0) {
+  if (v === null || typeof v !== "object" || depth >= 16)
+    return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v))
+    return `[${v.map((x) => canonicalJson(x, depth + 1)).join(",")}]`;
+  return `{${Object.keys(v).sort()
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k], depth + 1)}`)
+    .join(",")}}`;
+}
+export function syncFingerprintValues(parsed) {
+  const out = new Set();
+  const accounts = Array.isArray(parsed?.accounts) ? parsed.accounts : [];
+  for (const el of accounts) {
+    if (!meaningfulDeep(el)) continue;
+    if (typeof el === "string") {
+      if (el.trim().length >= 8) out.add(`str:${el.trim()}`);
+      continue;
+    }
+    if (!el || typeof el !== "object" || Array.isArray(el)) continue;
+    let found = false;
+    for (const k of FINGERPRINT_ID_KEYS) {
+      const v = el[k];
+      if ((typeof v === "string" && v.trim().length >= 8) ||
+          (typeof v === "number" && Number.isFinite(v) && v !== 0)) {
+        out.add(`id:${String(v).trim()}`);
+        found = true;
+      }
+    }
+    if (!found) out.add(`el:${canonicalJson(el)}`);
+  }
+  const cookies = parsed?.accountCookies;
+  if (cookies && typeof cookies === "object" && !Array.isArray(cookies)) {
+    for (const [k, v] of Object.entries(cookies)) {
+      if (k.trim().length >= 8 && meaningfulDeep(v))
+        out.add(`id:${k.trim()}`);
+    }
+  }
+  return [...out].slice(0, 128);
+}
+
+// Entitlement di payload adalah stamp server, bukan kata
+// klien: field premium/entitlement buatan klien (termasuk di
+// dalam profile) dibuang sebelum simpan; server menstempel
+// status Premium sebenarnya dari baris entitlement. Prefs
+// kosmetik Premium di profile tetap data klien — aplikasi
+// wajib menggerbang tampilannya dengan status server ini,
+// bukan dengan keberadaan prefs (kosmetik lokal tidak bisa
+// dicegah server; lihat THREAT-MODEL).
+export function stripClientEntitlement(parsed) {
+  if (!parsed || typeof parsed !== "object") return parsed;
+  for (const k of ["premium", "entitlement", "isPremium",
+    "premiumUntil", "graceUntil"])
+    delete parsed[k];
+  const profile = parsed.profile;
+  if (profile && typeof profile === "object" && !Array.isArray(profile)) {
+    for (const k of ["premium", "entitlement", "isPremium",
+      "premiumUntil", "graceUntil"])
+      delete profile[k];
+  }
+  return parsed;
+}
+
+// ADMIN_TOKEN kuat = entropi, bukan panjang: 32 karakter
+// "aaaa…" / pola berulang / urutan monoton ditolak fail-closed
+// sama seperti token hilang. Estimasi konservatif: entropi
+// Shannon distribusi karakter x panjang wajib >=112 bit,
+// >=12 karakter beda, tanpa periode pengulangan <=16 yang
+// menutupi >90% token, tanpa larian monoton >70%. Token acak
+// base64/hex 32+ dari generator lolos; frasa sandi manusia
+// panjang bisa gagal — itu disengaja, pakai token acak.
+export function adminTokenStrong(token) {
+  const t = typeof token === "string" ? token.trim() : "";
+  if (t.length < 32 || t.length > 512) return false;
+  const counts = new Map();
+  for (const ch of t) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  if (counts.size < 12) return false;
+  let entropy = 0;
+  for (const c of counts.values()) {
+    const p = c / t.length;
+    entropy -= p * Math.log2(p);
+  }
+  if (entropy * t.length < 112) return false;
+  for (let period = 1; period <= 16 && period < t.length; period++) {
+    let same = 0;
+    for (let i = period; i < t.length; i++)
+      if (t[i] === t[i - period]) same++;
+    if (same / (t.length - period) > 0.9) return false;
+  }
+  let mono = 0;
+  for (let i = 1; i < t.length; i++) {
+    const d = t.charCodeAt(i) - t.charCodeAt(i - 1);
+    if (d === 1 || d === -1) mono++;
+  }
+  if (mono / (t.length - 1) > 0.7) return false;
+  return true;
+}
+
+// Bucket rate-limit per IP: IPv6 dirotasi bebas di dalam /64
+// (privacy address), jadi bucket IPv6 adalah prefiks /64-nya,
+// bukan alamat penuh. IPv4 tetap alamat penuh (bucket /24
+// akan mengunci tetangga NAT). IPv4-mapped IPv6 dinormalkan
+// ke IPv4-nya. Bukan IP sah = "unknown" satu bucket bersama.
+export function normalizeIpForRateLimit(ip) {
+  const t = String(ip ?? "").trim().toLowerCase();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(t)) {
+    return t.split(".").every((o) => Number(o) <= 255) ? t : "unknown";
+  }
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(t);
+  if (mapped) return normalizeIpForRateLimit(mapped[1]);
+  if (!/^[0-9a-f:]+$/.test(t) || !t.includes(":")) return "unknown";
+  const halves = t.split("::");
+  if (halves.length > 2) return "unknown";
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if (halves.length === 1 && head.length !== 8) return "unknown";
+  if (head.length + tail.length > 8) return "unknown";
+  const groups = [...head,
+    ...Array(8 - head.length - tail.length).fill("0"), ...tail];
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return "unknown";
+  return groups.slice(0, 4)
+    .map((g) => parseInt(g, 16).toString(16)).join(":") + "::/64";
 }

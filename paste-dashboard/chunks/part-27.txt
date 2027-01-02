@@ -1,0 +1,39 @@
+          guardedDelete("sync_fingerprints"),
+          guardedDelete("sync_tombstones"),
+          guardedDelete("email_tokens"),
+          guardedDelete("identities"),
+          guardedDelete("entitlements"),
+          env.DB.prepare(
+            "UPDATE users SET deleted_at=?,password_hash=NULL,email=?," +
+            `email_inbox=NULL WHERE id=? AND deleted_at IS NULL AND ${SESSION_GUARD_SQL}`)
+            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id,
+              ...sessionGuardBinds(user)),
+          env.DB.prepare(
+            "DELETE FROM sessions WHERE user_id=? AND EXISTS(" +
+            "SELECT 1 FROM users WHERE id=? AND deleted_at IS NOT NULL)")
+            .bind(user.id, user.id),
+        ]);
+        if (changesOf(results?.[9]) !== 1) return err(401, "belum masuk");
+        await audit(env, user.id, "account_deleted");
+        return json({ ok: true });
+      }
+      return err(404, "tidak dikenal");
+    } catch (e) {
+      if (e instanceof HttpError) return err(e.status, e.code);
+      return err(500, "kesalahan server");
+    }
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    maybeCleanup(env, ctx);
+    try { return withCors(req, await handle(req, env, ctx)); }
+    catch (e) {
+      if (e instanceof HttpError) return withCors(req, err(e.status, e.code));
+      return withCors(req, err(500, "kesalahan server"));
+    }
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(ensureSchema(env).then(() => retentionCleanup(env)));
+  },
+};

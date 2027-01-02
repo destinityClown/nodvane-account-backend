@@ -5,7 +5,9 @@
 -- pengosongan, replay Google sekali pakai, kolom auth/idle sesi,
 -- versi CAS entitlement, indeks retensi.
 -- 0.8.56: users/sessions.auth_epoch, orders.fulfil_token,
--- sync_blobs.empty. Worker juga membuat
+-- sync_blobs.empty.
+-- 0.8.57: users.email_inbox (klaim alias), sync_fingerprints
+-- (provenance identitas sesi). Worker juga membuat
 -- skema aditif ini sendiri secara idempoten (ensureSchema);
 -- migrations/0001-0855.sql untuk penerapan manual owner.
 -- Prinsip: server tidak menyimpan sesi Muse polos, password
@@ -21,7 +23,8 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT,              -- null bila hanya Google
   created_at INTEGER NOT NULL,
   deleted_at INTEGER,
-  auth_epoch INTEGER NOT NULL DEFAULT 0 -- naik tiap reset/verify
+  auth_epoch INTEGER NOT NULL DEFAULT 0, -- naik tiap reset/verify
+  email_inbox TEXT               -- inbox ternormalisasi alias Gmail/plus
 );
 
 CREATE TABLE IF NOT EXISTS identities (
@@ -132,6 +135,17 @@ CREATE TABLE IF NOT EXISTS sync_link_history (
   deleted_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, link_id)
 );
+
+-- Provenance: hash identitas sesi Muse yang tersimpan berisi
+-- per pemilik. PUT akun lain membawa identitas sama ditolak
+-- walau stamp dicopot/klaim tidak dideklarasikan. Dibersihkan
+-- saat save kosong/DELETE/hapus akun.
+CREATE TABLE IF NOT EXISTS sync_fingerprints (
+  fingerprint TEXT PRIMARY KEY,  -- sha256 identitas sesi, bukan isi
+  user_id TEXT NOT NULL REFERENCES users(id),
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_fingerprints_user ON sync_fingerprints(user_id);
 
 -- Intent pengosongan save berisi, terbitan server, sekali pakai,
 -- terikat user+link+versi+hash payload.

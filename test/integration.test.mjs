@@ -826,8 +826,12 @@ test("sync v2: taut pertama, update link sama, link beda 409 utuh, isolasi user"
   r = await call(env, "DELETE", "/sync/session",
     { linkId: link(10), expectedVersion: 2 }, u1.auth);
   assert.equal((await r.json()).blobVersion, 3);
+  // Payload beda dari milik u2: sesi identik milik akun lain
+  // tertangkap fingerprint provenance (0.8.57).
   r = await call(env, "PUT", "/sync/session",
-    { linkId: link(11), payload: payloadB, expectedVersion: 3 }, u1.auth);
+    { linkId: link(11),
+      payload: JSON.stringify({ accounts: ["sepuluh-akun-u1"] }),
+      expectedVersion: 3 }, u1.auth);
   assert.equal(r.status, 200);
   assert.equal((await r.json()).blobVersion, 4);
 });

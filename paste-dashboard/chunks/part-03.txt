@@ -1,3 +1,22 @@
+// dan menolak struktur absurd sebagai kosong (fail-closed ke
+// gerbang destruktif, bukan ke penerimaan).
+function meaningfulDeep(v, depth = 0) {
+  if (v === null || v === undefined || v === false) return false;
+  if (typeof v === "string") return v.trim() !== "";
+  if (typeof v === "number") return Number.isFinite(v) && v !== 0;
+  if (typeof v === "boolean") return v;
+  if (depth >= 32) return false;
+  if (Array.isArray(v)) return v.some((x) => meaningfulDeep(x, depth + 1));
+  if (typeof v === "object")
+    return Object.values(v).some((x) => meaningfulDeep(x, depth + 1));
+  return false;
+}
+// Payload wajib string JSON objek (bukan array/skalar/kosong).
+// Mengembalikan pesan error, atau null bila valid. Ukuran dicek
+// terpisah sebagai 413 di handler.
+function validateSyncPayload(payload, ownerAccountId = null, ownerEmailMasked = null) {
+  if (typeof payload !== "string" || !payload.trim()) return "payload wajib";
+  let parsed;
   try { parsed = JSON.parse(payload); } catch { return "payload bukan JSON"; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     return "payload wajib objek JSON";
@@ -10,11 +29,7 @@
   const validElement = (v) =>
     (typeof v === "string" && v.trim() !== "") ||
     (v !== null && typeof v === "object" && !Array.isArray(v) &&
-      Object.values(v).some((x) => x !== null && x !== undefined &&
-        x !== "" && x !== false &&
-        !(Array.isArray(x) && x.length === 0) &&
-        !(x !== null && typeof x === "object" && !Array.isArray(x) &&
-          Object.keys(x).length === 0)));
+      meaningfulDeep(v));
   if (!parsed.accounts.every(validElement)) return "payload sesi tidak valid";
   if (parsed.externalAgents !== undefined &&
       !parsed.externalAgents.every(validElement))
@@ -47,15 +62,14 @@
     return "payload bukan milik akun ini";
   return null;
 }
-const meaningful = (v) => {
-  if (v === null || v === undefined || v === "" || v === false) return false;
-  if (Array.isArray(v)) return v.length > 0;
-  if (typeof v === "object") return Object.keys(v).length > 0;
-  return true;
-};
+const meaningful = meaningfulDeep;
+// premium/entitlement adalah stamp server (lihat syncPut):
+// kunci klien dengan nama itu dibuang sebelum simpan dan tidak
+// pernah membuat payload kosong terlihat berisi.
 const SYNC_KNOWN_KEYS = new Set(["schemaVersion", "exportedAtMs", "sourcePlatform",
   "accounts", "externalAgents", "accountCookies", "profile", "profileReset",
-  "ownerAccountId", "ownerEmailMasked"]);
+  "ownerAccountId", "ownerEmailMasked", "premium", "entitlement",
+  "isPremium"]);
 // "Kosong" ketat untuk gerbang destruktif: tidak ada sesi Muse
 // bermakna, agent eksternal bermakna, cookie bermakna, atau
 // kunci tak dikenal berisi. Elemen [null]/[{}]/[""] tidak
@@ -63,12 +77,7 @@ const SYNC_KNOWN_KEYS = new Set(["schemaVersion", "exportedAtMs", "sourcePlatfor
 // kosong: menimpa save berisi dengan profil saja menghapus sesi
 // tersimpan, jadi wajib intent+re-auth sama seperti set kosong.
 // Profil tetap dilaporkan (hasProfile) untuk metadata/AAD.
-const meaningfulElement = (v) => {
-  if (typeof v === "string") return v.trim() !== "";
-  if (v !== null && typeof v === "object" && !Array.isArray(v))
-    return Object.values(v).some(meaningful);
-  return meaningful(v); // angka/true warisan: konservatif berisi
-};
+const meaningfulElement = (v) => meaningfulDeep(v);
 function syncPayloadCounts(parsed) {
   const profile = parsed?.profile && typeof parsed.profile === "object" &&
     !Array.isArray(parsed.profile) ? parsed.profile : {};
@@ -81,13 +90,3 @@ function syncPayloadCounts(parsed) {
     : false;
   const accounts = Array.isArray(parsed?.accounts)
     ? parsed.accounts.filter(meaningfulElement).length : 0;
-  const externalAgents = Array.isArray(parsed?.externalAgents)
-    ? parsed.externalAgents.filter(meaningfulElement).length : 0;
-  return { accounts, externalAgents, hasProfile,
-    empty: accounts === 0 && externalAgents === 0 && cookies === 0 &&
-      !unknown };
-}
-// Secret SYNC_ENCRYPTION_KEY: base64 (standar atau url) tepat
-// 32 byte. Hilang/invalid -> null; handler menjawab 503 dan
-// tidak pernah menyimpan plaintext sebagai gantinya.
-function parseSyncEncryptionKey(value) {

@@ -1,3 +1,12 @@
+  if (header.typ !== undefined && header.typ !== "JWT") return false;
+  if (payload.aud !== clientId) return false;
+  if (!["accounts.google.com", "https://accounts.google.com"].includes(payload.iss))
+    return false;
+  if (!Number.isFinite(payload.exp) || payload.exp <= at) return false;
+  if (!Number.isFinite(payload.iat) || payload.iat > at + 300 ||
+      payload.iat < at - 3600) return false;
+  if (payload.nbf !== undefined &&
+      (!Number.isFinite(payload.nbf) || payload.nbf > at + 300)) return false;
   if (payload.email_verified !== true) return false;
   if (typeof payload.sub !== "string" || !payload.sub || payload.sub.length > 255)
     return false;
@@ -11,93 +20,94 @@
   return true;
 }
 
-// Worker backend Akun & Premium Nodvane.
-// Terdeploy di Cloudflare (Worker + D1 nodvane-account); konfigurasi
-// google/email/checkout per plan dinyatakan jujur via /auth/config
-// dan endpoint yang belum terkonfigurasi menjawab 501, bukan
-// berpura-pura jalan. API key Lynk tidak dipakai jalur ini
-// (checkout link + UTM + webhook Merchant Key) dan tidak boleh
-// masuk aplikasi/repo.
-//
-// 0.8.55 (audit keamanan 0.8.54): tidak ada jalur dev-token atau
-// gerbang harga tes di kode; webhook hanya v2; expectedVersion
-// wajib; klaim basis terikat transaksional ke PUT pertama;
-// tombstone riwayat + generasi monotonik; pengosongan save berisi
-// wajib intent terbitan server; verifikasi email menetapkan
-// password pemilik mailbox; sesi idle + re-auth destruktif.
-// 0.8.56 (serang ulang 0.8.55): entitlement webhook terikat token
-// transisi batch sendiri (duplicate konkuren idempoten); klaim
-// basis dinilai semua cabang + respons seragam; stamp mask-only
-// ditolak; kosong ketat (null/profil-saja); GET nilai generasi +
-// tombstone; auth_epoch anti race login-vs-reset; rate limit
-// verify/reset; tanpa bucket global pengunci; ADMIN_TOKEN >=32
-// fail-closed; token email klaim atomik + alias bucket; kirim
-// email async anti enumerasi timing; DELETE sync CAS wajib;
-// save kosong pemilik tidak memblokir klaim.
+// --- Provenance sesi: nilai identitas untuk fingerprint ---
+// Stamp owner bisa dicopot penyerang yang memegang payload;
+// identitas sesi Muse di dalam payload tidak bisa dicopot
+// tanpa membuang sesinya sendiri. Server meng-hash nilai ini
+// (sync_fingerprints) dan menolak PUT akun lain yang membawa
+// identitas yang masih tersimpan berisi milik akun pertama,
+// dideklarasikan klaimnya atau tidak. Hanya field identitas
+// berentropi cukup (uuid/id/accountId/userId, >=8 karakter;
+// email sengaja TIDAK dipakai: mudah ditebak = oracle) dan
+// kunci accountCookies. Elemen string / tanpa field identitas
+// memakai hash elemen utuh kanonis: salinan persis tertangkap,
+// salinan yang diubah isinya tidak (batas jujur).
+const FINGERPRINT_ID_KEYS = ["uuid", "id", "accountId", "userId",
+  "account_id", "user_id"];
+function canonicalJson(v, depth = 0) {
+  if (v === null || typeof v !== "object" || depth >= 16)
+    return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v))
+    return `[${v.map((x) => canonicalJson(x, depth + 1)).join(",")}]`;
+  return `{${Object.keys(v).sort()
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k], depth + 1)}`)
+    .join(",")}}`;
+}
+function syncFingerprintValues(parsed) {
+  const out = new Set();
+  const accounts = Array.isArray(parsed?.accounts) ? parsed.accounts : [];
+  for (const el of accounts) {
+    if (!meaningfulDeep(el)) continue;
+    if (typeof el === "string") {
+      if (el.trim().length >= 8) out.add(`str:${el.trim()}`);
+      continue;
+    }
+    if (!el || typeof el !== "object" || Array.isArray(el)) continue;
+    let found = false;
+    for (const k of FINGERPRINT_ID_KEYS) {
+      const v = el[k];
+      if ((typeof v === "string" && v.trim().length >= 8) ||
+          (typeof v === "number" && Number.isFinite(v) && v !== 0)) {
+        out.add(`id:${String(v).trim()}`);
+        found = true;
+      }
+    }
+    if (!found) out.add(`el:${canonicalJson(el)}`);
+  }
+  const cookies = parsed?.accountCookies;
+  if (cookies && typeof cookies === "object" && !Array.isArray(cookies)) {
+    for (const [k, v] of Object.entries(cookies)) {
+      if (k.trim().length >= 8 && meaningfulDeep(v))
+        out.add(`id:${k.trim()}`);
+    }
+  }
+  return [...out].slice(0, 128);
+}
 
-const SESSION_DAYS = 30;
-const SESSION_IDLE_DAYS = 14;
-const REAUTH_WINDOW_SEC = 30 * 60;
-const BODY_MAX_BYTES = 64 * 1024;
-// Payload sesi maks ~384 KiB; body JSON membungkusnya sebagai
-// string ter-escape, jadi batas body lebih longgar dari payload.
-const SYNC_BODY_MAX_BYTES = 1024 * 1024;
-const WEBHOOK_BODY_MAX_BYTES = 256 * 1024;
-const EMAIL_TOKEN_TTL_SEC = 3600;
-// Token email baru tidak membatalkan/mengganti token yang baru
-// saja terbit: request berulang tidak bisa membatalkan kode
-// pemilik mailbox atau membombardir emailnya.
-const EMAIL_TOKEN_REISSUE_COOLDOWN_SEC = 300;
-const EMPTY_INTENT_TTL_SEC = 300;
-// Semua respons API no-store: respons terautentikasi (/me, GET
-// sync berisi sesi Muse, status Premium) tidak boleh singgah di
-// cache perantara/browser; respons publik pun tidak ada yang
-// perlu di-cache.
-const json = (obj, status = 200, headers = {}) =>
-  new Response(JSON.stringify(obj), { status,
-    headers: { "content-type": "application/json",
-      "cache-control": "no-store", ...headers } });
-const err = (status, code) => json({ error: code }, status);
-const reauthErr = () =>
-  json({ error: "perlu masuk ulang", code: "reauth_required" }, 401);
-const NO_STORE = { "cache-control": "no-store" };
-class HttpError extends Error {
-  constructor(status, code) { super(code); this.status = status; this.code = code; }
+// Entitlement di payload adalah stamp server, bukan kata
+// klien: field premium/entitlement buatan klien (termasuk di
+// dalam profile) dibuang sebelum simpan; server menstempel
+// status Premium sebenarnya dari baris entitlement. Prefs
+// kosmetik Premium di profile tetap data klien — aplikasi
+// wajib menggerbang tampilannya dengan status server ini,
+// bukan dengan keberadaan prefs (kosmetik lokal tidak bisa
+// dicegah server; lihat THREAT-MODEL).
+function stripClientEntitlement(parsed) {
+  if (!parsed || typeof parsed !== "object") return parsed;
+  for (const k of ["premium", "entitlement", "isPremium",
+    "premiumUntil", "graceUntil"])
+    delete parsed[k];
+  const profile = parsed.profile;
+  if (profile && typeof profile === "object" && !Array.isArray(profile)) {
+    for (const k of ["premium", "entitlement", "isPremium",
+      "premiumUntil", "graceUntil"])
+      delete profile[k];
+  }
+  return parsed;
 }
-const validNewPassword = (v) => typeof v === "string" &&
-  v.length >= PASSWORD_MIN_LENGTH && v.length <= PASSWORD_MAX_LENGTH;
-const changesOf = (res) => res?.meta?.changes ?? 0;
 
-// Aplikasi Tauri Android memanggil API lintas origin dari WebView.
-// Tanpa CORS, fetch JSON + Authorization gagal sebelum handler dan
-// aplikasi salah melaporkannya sebagai tidak ada koneksi. Hanya
-// origin WebView aplikasi sendiri yang diizinkan; webhook Lynk dan
-// pemanggil server-ke-server tidak membutuhkan CORS.
-const APP_ORIGINS = new Set([
-  "https://tauri.localhost",
-  "http://tauri.localhost",
-  "tauri://localhost",
-]);
-function withCors(req, res) {
-  const origin = req.headers.get("origin") ?? "";
-  if (!APP_ORIGINS.has(origin)) return res;
-  const headers = new Headers(res.headers);
-  headers.set("access-control-allow-origin", origin);
-  headers.set("vary", "Origin");
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
-}
-function corsPreflight(req) {
-  const origin = req.headers.get("origin") ?? "";
-  if (!APP_ORIGINS.has(origin)) return err(403, "origin ditolak");
-  return new Response(null, { status: 204, headers: {
-    "access-control-allow-origin": origin,
-    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "access-control-allow-headers": "authorization, content-type, if-match",
-    "access-control-max-age": "86400",
-    "vary": "Origin, Access-Control-Request-Headers",
-  } });
-}
-function planConfig(env, planId) {
-  // Nilai dashboard di-trim; URL wajib host Lynk resmi https;
-  // URL/block kedua plan sama persis = salah paste, tidak siap.
-  const rawUrl = planId === "monthly" ? env.LYNK_CHECKOUT_URL_MONTHLY : env.LYNK_CHECKOUT_URL_PERMANENT;
+// ADMIN_TOKEN kuat = entropi, bukan panjang: 32 karakter
+// "aaaa…" / pola berulang / urutan monoton ditolak fail-closed
+// sama seperti token hilang. Estimasi konservatif: entropi
+// Shannon distribusi karakter x panjang wajib >=112 bit,
+// >=12 karakter beda, tanpa periode pengulangan <=16 yang
+// menutupi >90% token, tanpa larian monoton >70%. Token acak
+// base64/hex 32+ dari generator lolos; frasa sandi manusia
+// panjang bisa gagal — itu disengaja, pakai token acak.
+function adminTokenStrong(token) {
+  const t = typeof token === "string" ? token.trim() : "";
+  if (t.length < 32 || t.length > 512) return false;
+  const counts = new Map();
+  for (const ch of t) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  if (counts.size < 12) return false;
+  let entropy = 0;
