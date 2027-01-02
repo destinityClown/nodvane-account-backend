@@ -1,3 +1,23 @@
+// boolean, tanpa isi/email; owner boleh full atau tersamar
+// (huruf pertama+domain, fail-safe: cocok longgar = dianggap ada).
+async function syncOwnerCheck(req, env, user) {
+  if (!(await rateLimit(env, `sync-owner-check:${user.id}`, 10)))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req, 4096);
+  const owner = normalizeEmail(b?.owner);
+  const m = owner.match(/^([^@*])[^@]*@([^@]+)$/);
+  if (!m) return err(400, "owner tidak valid");
+  const masked = owner.includes("*");
+  // Oracle guard: akun sendiri tidak dibedakan, boolean saja.
+  if (!masked && owner === user.email) return json({ ownerSaveExists: false }, 200, NO_STORE);
+  const row = masked
+    ? await env.DB.prepare(
+        "SELECT u.id FROM users u JOIN sync_blobs b ON b.user_id=u.id " +
+        "WHERE u.deleted_at IS NULL AND u.id<>? AND substr(u.email,1,1)=? " +
+        "AND substr(u.email,instr(u.email,'@')+1)=? LIMIT 1")
+      .bind(user.id, m[1], m[2]).first()
+    : await env.DB.prepare(
+        "SELECT u.id FROM users u JOIN sync_blobs b ON b.user_id=u.id " +
         "WHERE u.deleted_at IS NULL AND u.id<>? AND u.email=? LIMIT 1")
       .bind(user.id, owner).first();
   return json({ ownerSaveExists: Boolean(row) }, 200, NO_STORE);
@@ -69,19 +89,3 @@ async function handle(req, env) {
         if (!(await rateLimit(env, "admin-revoke", 60))) return err(429, "terlalu sering");
         const b = await bodyJson(req);
         if (typeof b?.orderId !== "string" || !b.orderId || b.orderId.length > 128)
-          return err(400, "orderId wajib");
-        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
-        if (!order) return err(404, "order tidak dikenal");
-        // Uang masuk tanpa fulfilment (expired dibayar telat) yang
-        // sudah di-refund manual di Lynk: tandai refunded, entitlement
-        // tidak disentuh.
-        if (order.status === "expired" ||
-            (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
-          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
-            .bind(order.id).run();
-          await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
-          return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
-        }
-        // Hanya order paid yang bisa di-refund. Refunded = idempoten.
-        if (order.status !== "paid" && order.status !== "refunded")
-          return err(409, "order belum paid");

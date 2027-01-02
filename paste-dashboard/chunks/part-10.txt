@@ -87,9 +87,8 @@ async function syncPut(req, env, user) {
       }
     }
     const currentVersion = existing?.blob_version ?? 0;
-    if (expected.value !== null && expected.value !== currentVersion) {
-      await audit(env, user.id, "sync_put_conflict", "versi-berubah");
-      return json({ error: "versi sesi berubah", blobVersion: currentVersion }, 409);
-    }
-    if (!key) return err(503, "sync belum tersedia");
-    const nextVersion = currentVersion + 1;
+    // P0 Alger: save kosong otomatis tidak menimpa save berisi.
+    // Pengosongan hanya explicitEmpty (set kosong akun kedua /
+    // purge) atau DELETE Hapus tautan eksplisit.
+    if (existing && b.explicitEmpty !== true) {
+      let incomingAccounts = null;

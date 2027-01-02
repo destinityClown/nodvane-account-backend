@@ -747,7 +747,7 @@ test("sync v2: taut pertama, update link sama, link beda 409 utuh, isolasi user"
   assert.ok(!rowA.ciphertext.includes("TOKEN-RAHASIA-A"));
   assert.ok(!rowA.metadata.includes("TOKEN-RAHASIA-A"));
   assert.deepEqual(Object.keys(JSON.parse(rowA.metadata)).sort(),
-    ["aad", "cipher", "linkId", "nonce", "v"]);
+    ["aad", "accounts", "cipher", "linkId", "nonce", "v"]);
   // GET terdekripsi sama persis.
   r = await call(env, "GET", "/sync/session", null, u1.auth);
   let got = await r.json();

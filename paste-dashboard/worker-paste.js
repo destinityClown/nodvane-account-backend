@@ -1064,6 +1064,19 @@ async function syncPut(req, env, user) {
       }
     }
     const currentVersion = existing?.blob_version ?? 0;
+    // P0 Alger: save kosong otomatis tidak menimpa save berisi.
+    // Pengosongan hanya explicitEmpty (set kosong akun kedua /
+    // purge) atau DELETE Hapus tautan eksplisit.
+    if (existing && b.explicitEmpty !== true) {
+      let incomingAccounts = null;
+      try { incomingAccounts = JSON.parse(b.payload).accounts?.length; } catch {}
+      let existingAccounts = null;
+      try { existingAccounts = JSON.parse(existing.metadata).accounts; } catch {}
+      if (incomingAccounts === 0 && (existingAccounts === undefined || existingAccounts === null || existingAccounts > 0)) {
+        await audit(env, user.id, "sync_put_conflict", "kosong-menimpa-berisi");
+        return err(409, "sesi kosong tidak menimpa sesi berisi");
+      }
+    }
     if (expected.value !== null && expected.value !== currentVersion) {
       await audit(env, user.id, "sync_put_conflict", "versi-berubah");
       return json({ error: "versi sesi berubah", blobVersion: currentVersion }, 409);
@@ -1072,8 +1085,10 @@ async function syncPut(req, env, user) {
     const nextVersion = currentVersion + 1;
     const { ciphertext, nonce } = await encryptSyncPayload(
       key, user.id, b.payload, syncAad(user.id, b.linkId, nextVersion));
+    let accountCount = 0;
+    try { accountCount = JSON.parse(b.payload).accounts?.length ?? 0; } catch {}
     const metadata = JSON.stringify(
-      { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce, aad: 2 });
+      { v: 2, cipher: "aes-256-gcm", linkId: b.linkId, nonce, aad: 2, accounts: accountCount });
     const at = nowSec();
     await env.DB.prepare(
       "INSERT INTO sync_blobs(user_id,ciphertext,metadata,blob_version,updated_at) VALUES(?,?,?,?,?) " +
@@ -1150,13 +1165,15 @@ async function syncGet(env, user) {
 // boolean, tanpa isi/email; owner boleh full atau tersamar
 // (huruf pertama+domain, fail-safe: cocok longgar = dianggap ada).
 async function syncOwnerCheck(req, env, user) {
-  if (!(await rateLimit(env, `sync-owner-check:${user.id}`, 30)))
+  if (!(await rateLimit(env, `sync-owner-check:${user.id}`, 10)))
     return err(429, "terlalu sering");
   const b = await bodyJson(req, 4096);
   const owner = normalizeEmail(b?.owner);
   const m = owner.match(/^([^@*])[^@]*@([^@]+)$/);
   if (!m) return err(400, "owner tidak valid");
   const masked = owner.includes("*");
+  // Oracle guard: akun sendiri tidak dibedakan, boolean saja.
+  if (!masked && owner === user.email) return json({ ownerSaveExists: false }, 200, NO_STORE);
   const row = masked
     ? await env.DB.prepare(
         "SELECT u.id FROM users u JOIN sync_blobs b ON b.user_id=u.id " +

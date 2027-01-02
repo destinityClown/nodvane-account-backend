@@ -1,3 +1,20 @@
+          return err(429, "terlalu sering");
+        // Tombstone mengingat linkId yang dihapus: replay PUT
+        // linkId lama ditolak, taut ulang wajib linkId baru.
+        // DELETE ulang tanpa blob tidak menghapus ingatan itu.
+        const cur = await env.DB.prepare(
+          "SELECT metadata FROM sync_blobs WHERE user_id=?").bind(user.id).first();
+        const curCls = cur ? classifySyncMetadata(cur.metadata) : null;
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
+          env.DB.prepare(
+            "INSERT INTO sync_tombstones(user_id,deleted_at,link_id) VALUES(?,?,?) " +
+            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at," +
+            "link_id=COALESCE(excluded.link_id,sync_tombstones.link_id)"
+          ).bind(user.id, nowSec(), curCls?.kind === "v2" ? curCls.linkId : null),
+        ]);
+        await audit(env, user.id, "sync_deleted");
+        return json({ ok: true, deletedAt: nowSec(),
           backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
       }
       if (req.method === "DELETE" && path === "/account") {

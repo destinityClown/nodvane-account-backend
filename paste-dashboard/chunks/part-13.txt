@@ -1,3 +1,19 @@
+          return err(400, "orderId wajib");
+        const order = await env.DB.prepare("SELECT * FROM orders WHERE id=?").bind(b.orderId).first();
+        if (!order) return err(404, "order tidak dikenal");
+        // Uang masuk tanpa fulfilment (expired dibayar telat) yang
+        // sudah di-refund manual di Lynk: tandai refunded, entitlement
+        // tidak disentuh.
+        if (order.status === "expired" ||
+            (order.status === "pending" && nowSec() - order.created_at > ORDER_PENDING_TTL_SEC)) {
+          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status IN ('expired','pending')")
+            .bind(order.id).run();
+          await audit(env, order.user_id, "premium_refunded_no_entitlement", order.id);
+          return json({ ok: true, alreadyRefunded: false, noEntitlement: true });
+        }
+        // Hanya order paid yang bisa di-refund. Refunded = idempoten.
+        if (order.status !== "paid" && order.status !== "refunded")
+          return err(409, "order belum paid");
         const alreadyRefunded = order.status === "refunded";
         if (!alreadyRefunded)
           await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
@@ -62,20 +78,3 @@
       if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
       if (req.method === "DELETE" && path === "/sync/session") {
         if (!(await rateLimit(env, `sync-delete:${user.id}`, 10)))
-          return err(429, "terlalu sering");
-        // Tombstone mengingat linkId yang dihapus: replay PUT
-        // linkId lama ditolak, taut ulang wajib linkId baru.
-        // DELETE ulang tanpa blob tidak menghapus ingatan itu.
-        const cur = await env.DB.prepare(
-          "SELECT metadata FROM sync_blobs WHERE user_id=?").bind(user.id).first();
-        const curCls = cur ? classifySyncMetadata(cur.metadata) : null;
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
-          env.DB.prepare(
-            "INSERT INTO sync_tombstones(user_id,deleted_at,link_id) VALUES(?,?,?) " +
-            "ON CONFLICT(user_id) DO UPDATE SET deleted_at=excluded.deleted_at," +
-            "link_id=COALESCE(excluded.link_id,sync_tombstones.link_id)"
-          ).bind(user.id, nowSec(), curCls?.kind === "v2" ? curCls.linkId : null),
-        ]);
-        await audit(env, user.id, "sync_deleted");
-        return json({ ok: true, deletedAt: nowSec(),
