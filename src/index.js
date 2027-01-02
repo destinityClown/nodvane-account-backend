@@ -166,7 +166,7 @@ async function entitlement(env, userId) {
   return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
 }
 function mePayload(user, ent) {
-  return { accountId: user.id, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
+  return { accountId: user.id, email: user.email, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
     ...premiumStatus(ent) };
 }
 
@@ -783,6 +783,34 @@ async function syncGet(env, user) {
     blobVersion: blob.blob_version, updatedAt: blob.updated_at });
 }
 
+// 0.8.53 pola umum: klaim pemilik basis lokal lama hanya sah
+// selama save pemilik itu masih ada di server. Database kosong /
+// akun pemilik terhapus = klaim usang, email pertama mana pun
+// menerima basis lokal. Save pemilik masih ada = basis miliknya,
+// email lain tidak menerima salinan (anti bocor). Jawaban hanya
+// boolean, tanpa isi/email; owner boleh full atau tersamar
+// (huruf pertama+domain, fail-safe: cocok longgar = dianggap ada).
+async function syncOwnerCheck(req, env, user) {
+  if (!(await rateLimit(env, `sync-owner-check:${user.id}`, 30)))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req, 4096);
+  const owner = normalizeEmail(b?.owner);
+  const m = owner.match(/^([^@*])[^@]*@([^@]+)$/);
+  if (!m) return err(400, "owner tidak valid");
+  const masked = owner.includes("*");
+  const row = masked
+    ? await env.DB.prepare(
+        "SELECT u.id FROM users u JOIN sync_blobs b ON b.user_id=u.id " +
+        "WHERE u.deleted_at IS NULL AND u.id<>? AND substr(u.email,1,1)=? " +
+        "AND substr(u.email,instr(u.email,'@')+1)=? LIMIT 1")
+      .bind(user.id, m[1], m[2]).first()
+    : await env.DB.prepare(
+        "SELECT u.id FROM users u JOIN sync_blobs b ON b.user_id=u.id " +
+        "WHERE u.deleted_at IS NULL AND u.id<>? AND u.email=? LIMIT 1")
+      .bind(user.id, owner).first();
+  return json({ ownerSaveExists: Boolean(row) }, 200, NO_STORE);
+}
+
 async function handle(req, env) {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -924,6 +952,7 @@ async function handle(req, env) {
           status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
           200, NO_STORE);
       }
+      if (req.method === "POST" && path === "/sync/owner-check") return await syncOwnerCheck(req, env, user);
       if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
       if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
       if (req.method === "DELETE" && path === "/sync/session") {

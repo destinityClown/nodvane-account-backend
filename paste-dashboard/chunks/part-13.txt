@@ -1,3 +1,24 @@
+        const alreadyRefunded = order.status === "refunded";
+        if (!alreadyRefunded)
+          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
+            .bind(order.id).run();
+        // Entitlement dihitung ulang dari order paid tersisa:
+        // refund satu bulanan tidak mencabut bulanan lain, refund
+        // permanen jatuh kembali ke bulanan yang masih paid.
+        const paidOrders = await env.DB.prepare(
+          "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
+          "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
+        const next = recomputeEntitlement(paidOrders.results ?? paidOrders);
+        const reason = String(b?.reason ?? "refund").slice(0, 100);
+        await env.DB.prepare(
+          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
+          "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
+          "premium_until=excluded.premium_until,revoked_at=excluded.revoked_at," +
+          "revoke_reason=excluded.revoke_reason,updated_at=excluded.updated_at"
+        ).bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
+          next ? null : nowSec(), next ? null : reason, nowSec()).run();
+        if (!alreadyRefunded) await audit(env, order.user_id, "premium_revoked", order.id);
+        return json({ ok: true, alreadyRefunded,
           ...premiumStatus(next ? { ...next, revoked_at: null } : { revoked_at: nowSec() }) });
       }
 
@@ -36,6 +57,7 @@
           status, reason: finalReason, createdAt: order.created_at, paidAt: order.paid_at ?? null },
           200, NO_STORE);
       }
+      if (req.method === "POST" && path === "/sync/owner-check") return await syncOwnerCheck(req, env, user);
       if (req.method === "PUT" && path === "/sync/session") return await syncPut(req, env, user);
       if (req.method === "GET" && path === "/sync/session") return await syncGet(env, user);
       if (req.method === "DELETE" && path === "/sync/session") {
@@ -57,35 +79,3 @@
         ]);
         await audit(env, user.id, "sync_deleted");
         return json({ ok: true, deletedAt: nowSec(),
-          backupNote: "DB hidup terhapus; cadangan D1 kedaluwarsa maks 7 hari (free)" });
-      }
-      if (req.method === "DELETE" && path === "/account") {
-        if (!(await rateLimit(env, `account-delete:${user.id}`, 5)))
-          return err(429, "terlalu sering");
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM sync_blobs WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM identities WHERE user_id=?").bind(user.id),
-          env.DB.prepare("DELETE FROM entitlements WHERE user_id=?").bind(user.id),
-          env.DB.prepare("UPDATE users SET deleted_at=?,password_hash=NULL,email=? WHERE id=?")
-            .bind(nowSec(), `deleted-${user.id}@invalid`, user.id),
-        ]);
-        await audit(env, user.id, "account_deleted");
-        return json({ ok: true });
-      }
-      return err(404, "tidak dikenal");
-    } catch (e) {
-      if (e instanceof HttpError) return err(e.status, e.code);
-      return err(500, "kesalahan server");
-    }
-}
-
-export default {
-  async fetch(req, env) {
-    try { return withCors(req, await handle(req, env)); }
-    catch (e) {
-      if (e instanceof HttpError) return withCors(req, err(e.status, e.code));
-      return withCors(req, err(500, "kesalahan server"));
-    }
-  },
-};

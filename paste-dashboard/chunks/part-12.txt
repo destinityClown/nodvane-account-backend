@@ -1,3 +1,30 @@
+        "WHERE u.deleted_at IS NULL AND u.id<>? AND u.email=? LIMIT 1")
+      .bind(user.id, owner).first();
+  return json({ ownerSaveExists: Boolean(row) }, 200, NO_STORE);
+}
+
+async function handle(req, env) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    try {
+      if (req.method === "OPTIONS") return corsPreflight(req);
+      if (path === "/health")
+        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
+      if (req.method === "GET" && path === "/auth/config")
+        return json(authConfig(env), 200, NO_STORE);
+      if (req.method === "POST" && path === "/auth/register") return await register(req, env);
+      if (req.method === "POST" && path === "/auth/login") return await login(req, env);
+      if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
+      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
+        return req.method === "GET" ? json({ ok: true, test: true }) : await lynkWebhook(req, env);
+      if (req.method === "POST" && path === "/auth/verify-email") {
+        const b = await bodyJson(req);
+        const userId = await consumeEmailToken(env, b?.token, "verify");
+        if (!userId) return err(400, "token tidak valid");
+        await env.DB.prepare("UPDATE users SET email_verified_at=? WHERE id=?")
+          .bind(nowSec(), userId).run();
+        return json({ ok: true });
+      }
       if (req.method === "POST" && path === "/auth/request-reset") {
         const b = await bodyJson(req);
         const email = normalizeEmail(b?.email);
@@ -58,24 +85,3 @@
         // Hanya order paid yang bisa di-refund. Refunded = idempoten.
         if (order.status !== "paid" && order.status !== "refunded")
           return err(409, "order belum paid");
-        const alreadyRefunded = order.status === "refunded";
-        if (!alreadyRefunded)
-          await env.DB.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status='paid'")
-            .bind(order.id).run();
-        // Entitlement dihitung ulang dari order paid tersisa:
-        // refund satu bulanan tidak mencabut bulanan lain, refund
-        // permanen jatuh kembali ke bulanan yang masih paid.
-        const paidOrders = await env.DB.prepare(
-          "SELECT plan,paid_at,created_at FROM orders WHERE user_id=? AND status='paid' " +
-          "ORDER BY COALESCE(paid_at,created_at) ASC").bind(order.user_id).all();
-        const next = recomputeEntitlement(paidOrders.results ?? paidOrders);
-        const reason = String(b?.reason ?? "refund").slice(0, 100);
-        await env.DB.prepare(
-          "INSERT INTO entitlements(user_id,plan,premium_until,revoked_at,revoke_reason,updated_at) " +
-          "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan," +
-          "premium_until=excluded.premium_until,revoked_at=excluded.revoked_at," +
-          "revoke_reason=excluded.revoke_reason,updated_at=excluded.updated_at"
-        ).bind(order.user_id, next?.plan ?? order.plan, next?.premium_until ?? null,
-          next ? null : nowSec(), next ? null : reason, nowSec()).run();
-        if (!alreadyRefunded) await audit(env, order.user_id, "premium_revoked", order.id);
-        return json({ ok: true, alreadyRefunded,

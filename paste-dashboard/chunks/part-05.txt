@@ -10,7 +10,7 @@ async function entitlement(env, userId) {
   return env.DB.prepare("SELECT * FROM entitlements WHERE user_id=?").bind(userId).first();
 }
 function mePayload(user, ent) {
-  return { accountId: user.id, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
+  return { accountId: user.id, email: user.email, emailMasked: maskEmail(user.email), emailVerified: !!user.email_verified_at,
     ...premiumStatus(ent) };
 }
 

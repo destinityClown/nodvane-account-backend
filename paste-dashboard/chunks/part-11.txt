@@ -70,25 +70,26 @@ async function syncGet(env, user) {
     blobVersion: blob.blob_version, updatedAt: blob.updated_at });
 }
 
-async function handle(req, env) {
-    const url = new URL(req.url);
-    const path = url.pathname;
-    try {
-      if (req.method === "OPTIONS") return corsPreflight(req);
-      if (path === "/health")
-        return json({ ok: true, service: "nodvane-account", deployed: true }, 200, NO_STORE);
-      if (req.method === "GET" && path === "/auth/config")
-        return json(authConfig(env), 200, NO_STORE);
-      if (req.method === "POST" && path === "/auth/register") return await register(req, env);
-      if (req.method === "POST" && path === "/auth/login") return await login(req, env);
-      if (req.method === "POST" && path === "/auth/google") return await googleLogin(req, env);
-      if (path === "/webhooks/lynk" && (req.method === "POST" || req.method === "GET"))
-        return req.method === "GET" ? json({ ok: true, test: true }) : await lynkWebhook(req, env);
-      if (req.method === "POST" && path === "/auth/verify-email") {
-        const b = await bodyJson(req);
-        const userId = await consumeEmailToken(env, b?.token, "verify");
-        if (!userId) return err(400, "token tidak valid");
-        await env.DB.prepare("UPDATE users SET email_verified_at=? WHERE id=?")
-          .bind(nowSec(), userId).run();
-        return json({ ok: true });
-      }
+// 0.8.53 pola umum: klaim pemilik basis lokal lama hanya sah
+// selama save pemilik itu masih ada di server. Database kosong /
+// akun pemilik terhapus = klaim usang, email pertama mana pun
+// menerima basis lokal. Save pemilik masih ada = basis miliknya,
+// email lain tidak menerima salinan (anti bocor). Jawaban hanya
+// boolean, tanpa isi/email; owner boleh full atau tersamar
+// (huruf pertama+domain, fail-safe: cocok longgar = dianggap ada).
+async function syncOwnerCheck(req, env, user) {
+  if (!(await rateLimit(env, `sync-owner-check:${user.id}`, 30)))
+    return err(429, "terlalu sering");
+  const b = await bodyJson(req, 4096);
+  const owner = normalizeEmail(b?.owner);
+  const m = owner.match(/^([^@*])[^@]*@([^@]+)$/);
+  if (!m) return err(400, "owner tidak valid");
+  const masked = owner.includes("*");
+  const row = masked
+    ? await env.DB.prepare(
+        "SELECT u.id FROM users u JOIN sync_blobs b ON b.user_id=u.id " +
+        "WHERE u.deleted_at IS NULL AND u.id<>? AND substr(u.email,1,1)=? " +
+        "AND substr(u.email,instr(u.email,'@')+1)=? LIMIT 1")
+      .bind(user.id, m[1], m[2]).first()
+    : await env.DB.prepare(
+        "SELECT u.id FROM users u JOIN sync_blobs b ON b.user_id=u.id " +
